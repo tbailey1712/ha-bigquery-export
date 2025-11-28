@@ -129,10 +129,8 @@ toolbox
 toolbox-token/
 refresh_bq_token.sh
 
-# Other project directories
+# Other project directories (not part of core integration)
 cloud_functions/
 home_assistant_sensors/
 ml_models/
 reports/
-scripts/
-sql/
