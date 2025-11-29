@@ -2371,6 +2371,162 @@ class BigQueryExportService:
 
         return await self.hass.async_add_executor_job(_export)
 
+    async def async_backfill_statistics(
+        self,
+        start_year: int = 2013,
+        end_year: int | None = None,
+        dry_run: bool = False,
+        checkpoint_year: int | None = None
+    ) -> dict[str, Any]:
+        """Backfill historical statistics data to BigQuery in yearly chunks.
+
+        This method exports statistics data year-by-year to avoid overwhelming
+        the system with a 12-year query. It supports pause/resume via checkpoints.
+
+        Args:
+            start_year: First year to export (default 2013)
+            end_year: Last year to export (default current year)
+            dry_run: If True, log what would be exported without uploading
+            checkpoint_year: Resume from this year (skip earlier years)
+
+        Returns:
+            Dictionary with backfill results:
+            - total_records: Total records exported
+            - years_completed: List of years successfully exported
+            - years_failed: List of years that failed
+            - duration_seconds: Total execution time
+            - last_completed_year: Last year successfully exported (for resume)
+        """
+        from datetime import datetime, timezone
+        import time
+
+        if end_year is None:
+            end_year = datetime.now().year
+
+        _LOGGER.info(f"Starting statistics backfill: {start_year}-{end_year}")
+        if dry_run:
+            _LOGGER.info("DRY RUN MODE - No data will be uploaded to BigQuery")
+        if checkpoint_year:
+            _LOGGER.info(f"Resuming from checkpoint: {checkpoint_year}")
+
+        results = {
+            "total_records": 0,
+            "years_completed": [],
+            "years_failed": [],
+            "duration_seconds": 0,
+            "last_completed_year": None,
+            "dry_run": dry_run
+        }
+
+        start_time = time.time()
+
+        try:
+            for year in range(start_year, end_year + 1):
+                # Skip years before checkpoint
+                if checkpoint_year and year < checkpoint_year:
+                    _LOGGER.info(f"⏩ Skipping {year} (before checkpoint)")
+                    continue
+
+                # Define year boundaries
+                year_start = datetime(year, 1, 1, tzinfo=timezone.utc)
+                year_end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+
+                # Generate batch ID for tracking
+                batch_id = f"backfill_{year}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+                _LOGGER.info("=" * 60)
+                _LOGGER.info(f"📅 Year {year} - Batch ID: {batch_id}")
+                _LOGGER.info("=" * 60)
+
+                if dry_run:
+                    # In dry-run, just count records
+                    def _count_records():
+                        try:
+                            recorder = get_instance(self.hass)
+                            if not recorder:
+                                return 0
+
+                            with recorder.get_session() as session:
+                                count_query = text("""
+                                    SELECT COUNT(*) as record_count
+                                    FROM statistics s
+                                    INNER JOIN statistics_meta m ON s.metadata_id = m.id
+                                    WHERE s.start_ts >= :start_ts
+                                      AND s.start_ts < :end_ts
+                                """)
+
+                                result = session.execute(
+                                    count_query,
+                                    {"start_ts": year_start, "end_ts": year_end}
+                                ).fetchone()
+
+                                return result[0] if result else 0
+                        except Exception as err:
+                            _LOGGER.error(f"Error counting records for {year}: {err}")
+                            return 0
+
+                    record_count = await self.hass.async_add_executor_job(_count_records)
+                    _LOGGER.info(f"🔍 DRY RUN: Would export {record_count:,} records for {year}")
+                    results["total_records"] += record_count
+                    results["years_completed"].append(year)
+
+                else:
+                    # Actually export the data
+                    try:
+                        records_exported = await self.async_export_statistics(
+                            start_time=year_start,
+                            end_time=year_end,
+                            batch_size=5000
+                        )
+
+                        if records_exported > 0:
+                            results["total_records"] += records_exported
+                            results["years_completed"].append(year)
+                            results["last_completed_year"] = year
+                            _LOGGER.info(f"✅ Year {year} complete: {records_exported:,} records exported")
+                        else:
+                            _LOGGER.warning(f"⚠️ Year {year} exported 0 records (may be empty or error)")
+                            results["years_completed"].append(year)
+                            results["last_completed_year"] = year
+
+                    except Exception as err:
+                        _LOGGER.error(f"❌ Year {year} failed: {err}", exc_info=True)
+                        results["years_failed"].append(year)
+                        # Don't stop - continue with next year
+                        continue
+
+            # Calculate duration
+            results["duration_seconds"] = int(time.time() - start_time)
+
+            # Summary
+            _LOGGER.info("=" * 60)
+            _LOGGER.info("📊 BACKFILL SUMMARY")
+            _LOGGER.info("=" * 60)
+            _LOGGER.info(f"Total Records: {results['total_records']:,}")
+            _LOGGER.info(f"Years Completed: {len(results['years_completed'])}/{end_year - start_year + 1}")
+            _LOGGER.info(f"Years Failed: {len(results['years_failed'])}")
+            _LOGGER.info(f"Duration: {results['duration_seconds']} seconds ({results['duration_seconds'] / 60:.1f} minutes)")
+
+            if results["years_failed"]:
+                _LOGGER.warning(f"Failed years: {results['years_failed']}")
+                _LOGGER.warning(f"To retry failed years, run with: checkpoint_year={results['years_failed'][0]}")
+
+            if results["last_completed_year"]:
+                _LOGGER.info(f"Last completed year: {results['last_completed_year']}")
+
+            if dry_run:
+                _LOGGER.info("🔍 DRY RUN COMPLETE - No data was uploaded")
+            else:
+                _LOGGER.info("✅ BACKFILL COMPLETE")
+
+            return results
+
+        except Exception as err:
+            _LOGGER.error(f"Backfill failed: {err}", exc_info=True)
+            results["duration_seconds"] = int(time.time() - start_time)
+            results["error"] = str(err)
+            return results
+
     async def async_analyze_export_status(self):
         """Analyze what's been exported vs what's available in local database.
 
