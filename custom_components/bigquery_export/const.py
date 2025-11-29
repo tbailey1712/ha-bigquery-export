@@ -3,11 +3,14 @@
 DOMAIN = "bigquery_export"
 
 # Service names
+SERVICE_MANUAL_EXPORT = "manual_export"
+SERVICE_INCREMENTAL_EXPORT = "incremental_export"
 SERVICE_CHECK_DATABASE_RETENTION = "check_database_retention"
 SERVICE_CHECK_STATISTICS_RETENTION = "check_statistics_retention"
 SERVICE_ANALYZE_EXPORT_STATUS = "analyze_export_status"
 SERVICE_FIND_DATA_GAPS = "find_data_gaps"
 SERVICE_ESTIMATE_BACKFILL = "estimate_backfill"
+SERVICE_BACKFILL_STATISTICS = "backfill_statistics"
 
 # Configuration keys
 CONF_PROJECT_ID = "project_id"
@@ -167,10 +170,6 @@ BIGQUERY_SCHEMA = [
 
     {"name": "export_timestamp", "type": "TIMESTAMP", "mode": "REQUIRED"},
 ]
-
-# Service names
-SERVICE_MANUAL_EXPORT = "manual_export"
-SERVICE_INCREMENTAL_EXPORT = "incremental_export"
 
 # Attributes
 ATTR_EXPORT_STATUS = "export_status"

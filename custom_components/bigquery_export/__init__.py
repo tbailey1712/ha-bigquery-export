@@ -19,6 +19,7 @@ from .const import (
     SERVICE_ANALYZE_EXPORT_STATUS,
     SERVICE_FIND_DATA_GAPS,
     SERVICE_ESTIMATE_BACKFILL,
+    SERVICE_BACKFILL_STATISTICS,
 )
 from .coordinator import BigQueryExportCoordinator
 from .services import BigQueryExportService
@@ -84,6 +85,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_ANALYZE_EXPORT_STATUS)
             hass.services.async_remove(DOMAIN, SERVICE_FIND_DATA_GAPS)
             hass.services.async_remove(DOMAIN, SERVICE_ESTIMATE_BACKFILL)
+            hass.services.async_remove(DOMAIN, SERVICE_BACKFILL_STATISTICS)
     
     return unload_ok
 
@@ -447,6 +449,103 @@ async def _async_register_services(
         else:
             _LOGGER.error("Failed to estimate backfill")
 
+    # Handle backfill statistics
+    async def handle_backfill_statistics(call):
+        """Handle the backfill_statistics service call."""
+        start_year = call.data.get('start_year', 2013)
+        end_year = call.data.get('end_year')
+        dry_run = call.data.get('dry_run', False)
+        checkpoint_year = call.data.get('checkpoint_year')
+
+        _LOGGER.info(f"Starting statistics backfill: {start_year}-{end_year or 'current'}")
+        if dry_run:
+            _LOGGER.info("DRY RUN MODE - No data will be uploaded")
+
+        # Show initial notification
+        await hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "message": f"**Mode:** {'🔍 DRY RUN' if dry_run else '📤 LIVE EXPORT'}\n"
+                           f"**Year Range:** {start_year}-{end_year or 'current'}\n"
+                           f"**Checkpoint:** {checkpoint_year if checkpoint_year else 'None (starting from beginning)'}\n\n"
+                           f"⏳ Backfill in progress... Check logs for detailed progress.",
+                "title": "📅 Statistics Backfill Started",
+                "notification_id": "bigquery_statistics_backfill"
+            }
+        )
+
+        # Execute backfill
+        result = await export_service.async_backfill_statistics(
+            start_year=start_year,
+            end_year=end_year,
+            dry_run=dry_run,
+            checkpoint_year=checkpoint_year
+        )
+
+        # Show completion notification
+        if result:
+            years_total = result.get('years_completed', []) + result.get('years_failed', [])
+            duration_min = result['duration_seconds'] / 60
+
+            if result.get('error'):
+                message = (
+                    f"## ❌ Backfill Failed\n\n"
+                    f"**Error:** {result['error']}\n"
+                    f"**Duration:** {duration_min:.1f} minutes\n\n"
+                    f"Check logs for details."
+                )
+                title = "❌ Statistics Backfill Failed"
+            elif dry_run:
+                message = (
+                    f"## 🔍 DRY RUN Complete\n\n"
+                    f"**Total Records:** {result['total_records']:,}\n"
+                    f"**Years Scanned:** {len(result['years_completed'])}\n"
+                    f"**Duration:** {duration_min:.1f} minutes\n\n"
+                    f"✅ No data was uploaded. Run without `dry_run: true` to perform actual export."
+                )
+                title = "🔍 Statistics Backfill DRY RUN"
+            else:
+                failed_count = len(result.get('years_failed', []))
+                if failed_count > 0:
+                    message = (
+                        f"## ⚠️ Backfill Completed with Errors\n\n"
+                        f"**Total Records:** {result['total_records']:,}\n"
+                        f"**Years Completed:** {len(result['years_completed'])}/{len(years_total)}\n"
+                        f"**Years Failed:** {failed_count}\n"
+                        f"**Failed Years:** {', '.join(map(str, result['years_failed']))}\n"
+                        f"**Duration:** {duration_min:.1f} minutes\n\n"
+                        f"💡 To retry failed years, run service with:\n"
+                        f"`checkpoint_year: {result['years_failed'][0]}`"
+                    )
+                    title = "⚠️ Statistics Backfill Partial Success"
+                else:
+                    message = (
+                        f"## ✅ Backfill Complete\n\n"
+                        f"**Total Records:** {result['total_records']:,}\n"
+                        f"**Years Exported:** {len(result['years_completed'])}\n"
+                        f"**Year Range:** {min(result['years_completed'])}-{max(result['years_completed'])}\n"
+                        f"**Duration:** {duration_min:.1f} minutes ({result['duration_seconds']} seconds)\n\n"
+                        f"✅ All statistics data successfully exported to BigQuery!\n\n"
+                        f"Query your data:\n"
+                        f"`SELECT * FROM statistics_data WHERE DATE(start_ts) = '2024-01-01' LIMIT 10`"
+                    )
+                    title = "✅ Statistics Backfill Complete"
+
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "message": message,
+                    "title": title,
+                    "notification_id": "bigquery_statistics_backfill"
+                }
+            )
+
+            _LOGGER.info(f"Statistics backfill complete: {result}")
+        else:
+            _LOGGER.error("Statistics backfill returned no result")
+
     # Register services
     hass.services.async_register(DOMAIN, SERVICE_MANUAL_EXPORT, handle_manual_export)
     hass.services.async_register(DOMAIN, SERVICE_INCREMENTAL_EXPORT, handle_incremental_export)
@@ -455,5 +554,6 @@ async def _async_register_services(
     hass.services.async_register(DOMAIN, SERVICE_ANALYZE_EXPORT_STATUS, handle_analyze_export_status)
     hass.services.async_register(DOMAIN, SERVICE_FIND_DATA_GAPS, handle_find_data_gaps)
     hass.services.async_register(DOMAIN, SERVICE_ESTIMATE_BACKFILL, handle_estimate_backfill)
+    hass.services.async_register(DOMAIN, SERVICE_BACKFILL_STATISTICS, handle_backfill_statistics)
 
     _LOGGER.debug("Services registered successfully")
