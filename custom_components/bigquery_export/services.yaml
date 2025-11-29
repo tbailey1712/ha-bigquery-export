@@ -27,3 +27,42 @@ manual_export:
 incremental_export:
   name: Incremental Export
   description: Export new Home Assistant data since the last export
+
+backfill_statistics:
+  name: Backfill Statistics
+  description: Export historical statistics data to BigQuery in yearly chunks (2013-present)
+  fields:
+    start_year:
+      name: Start Year
+      description: First year to export (default 2013)
+      example: 2013
+      selector:
+        number:
+          min: 2013
+          max: 2025
+          mode: box
+    end_year:
+      name: End Year
+      description: Last year to export (defaults to current year)
+      example: 2024
+      selector:
+        number:
+          min: 2013
+          max: 2025
+          mode: box
+    dry_run:
+      name: Dry Run
+      description: Test mode - counts records without uploading to BigQuery
+      example: true
+      default: false
+      selector:
+        boolean:
+    checkpoint_year:
+      name: Checkpoint Year
+      description: Resume from this year (skip earlier years). Use this to retry failed years.
+      example: 2020
+      selector:
+        number:
+          min: 2013
+          max: 2025
+          mode: box
