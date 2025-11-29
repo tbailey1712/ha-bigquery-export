@@ -2231,6 +2231,146 @@ class BigQueryExportService:
 
         return await self.hass.async_add_executor_job(_query_statistics)
 
+    async def async_export_statistics(
+        self,
+        start_time: datetime,
+        end_time: datetime,
+        batch_size: int = 5000
+    ) -> int:
+        """Export statistics data to BigQuery.
+
+        Args:
+            start_time: Start of export window
+            end_time: End of export window
+            batch_size: Records per batch (default 5000)
+
+        Returns:
+            Number of records exported
+        """
+        def _export():
+            try:
+                _LOGGER.info(f"Exporting statistics from {start_time} to {end_time}")
+
+                recorder = get_instance(self.hass)
+                if not recorder:
+                    _LOGGER.error("Recorder instance not available")
+                    return 0
+
+                with recorder.get_session() as session:
+                    # Query statistics with metadata join
+                    query = text("""
+                        SELECT
+                            s.id,
+                            s.created,
+                            s.start_ts,
+                            s.mean,
+                            s.min,
+                            s.max,
+                            s.sum,
+                            s.state,
+                            s.last_reset_ts,
+                            m.statistic_id,
+                            m.source,
+                            m.unit_of_measurement,
+                            m.has_mean,
+                            m.has_sum,
+                            m.name as friendly_name
+                        FROM statistics s
+                        INNER JOIN statistics_meta m ON s.metadata_id = m.id
+                        WHERE s.start_ts >= :start_ts
+                          AND s.start_ts < :end_ts
+                        ORDER BY s.start_ts
+                    """)
+
+                    start_ts = start_time.timestamp()
+                    end_ts = end_time.timestamp()
+
+                    _LOGGER.info(f"Querying statistics table (start_ts: {start_ts} to {end_ts})...")
+                    results = session.execute(
+                        query,
+                        {"start_ts": start_ts, "end_ts": end_ts}
+                    ).fetchall()
+
+                    if not results:
+                        _LOGGER.info("No statistics found in time range")
+                        return 0
+
+                    _LOGGER.info(f"Found {len(results)} statistics records to export")
+
+                    # Transform to BigQuery rows
+                    rows = []
+                    for row in results:
+                        # Extract domain from statistic_id
+                        domain = None
+                        entity_id = None
+                        if row.statistic_id and '.' in row.statistic_id:
+                            parts = row.statistic_id.split('.', 1)
+                            domain = parts[0]
+                            entity_id = row.statistic_id
+
+                        # Determine if hourly or daily based on typical period
+                        # Most HA statistics are hourly (3600 seconds)
+                        is_hourly = True  # Default assumption
+                        is_daily = False
+                        period_seconds = 3600  # Default hourly
+
+                        bq_row = {
+                            "record_id": f"{row.statistic_id}_{int(row.start_ts)}",
+                            "statistic_id": row.statistic_id,
+                            "entity_id": entity_id,
+                            "start_ts": datetime.fromtimestamp(row.start_ts).isoformat(),
+                            "created_ts": row.created.isoformat() if row.created else None,
+                            "last_reset_ts": datetime.fromtimestamp(row.last_reset_ts).isoformat() if row.last_reset_ts else None,
+                            "mean": float(row.mean) if row.mean is not None else None,
+                            "min": float(row.min) if row.min is not None else None,
+                            "max": float(row.max) if row.max is not None else None,
+                            "sum": float(row.sum) if row.sum is not None else None,
+                            "state": float(row.state) if row.state is not None else None,
+                            "source": row.source,
+                            "unit_of_measurement": row.unit_of_measurement,
+                            "has_mean": bool(row.has_mean) if row.has_mean is not None else False,
+                            "has_sum": bool(row.has_sum) if row.has_sum is not None else False,
+                            "domain": domain,
+                            "friendly_name": row.friendly_name,
+                            "is_hourly": is_hourly,
+                            "is_daily": is_daily,
+                            "period_seconds": period_seconds,
+                            "export_timestamp": datetime.now().isoformat(),
+                            "export_batch_id": f"{start_time.strftime('%Y%m%d_%H%M%S')}_{end_time.strftime('%Y%m%d_%H%M%S')}"
+                        }
+                        rows.append(bq_row)
+
+                # Upload to BigQuery in batches
+                table_id = f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
+                total_inserted = 0
+
+                _LOGGER.info(f"Uploading to BigQuery table: {table_id}")
+
+                for i in range(0, len(rows), batch_size):
+                    batch = rows[i:i + batch_size]
+                    batch_num = (i // batch_size) + 1
+                    total_batches = (len(rows) + batch_size - 1) // batch_size
+
+                    _LOGGER.info(f"Inserting batch {batch_num}/{total_batches} ({len(batch)} records)...")
+
+                    errors = self._client.insert_rows_json(table_id, batch)
+
+                    if errors:
+                        _LOGGER.error(f"Errors inserting batch {batch_num}: {errors}")
+                        # Continue with other batches even if one fails
+                    else:
+                        total_inserted += len(batch)
+                        _LOGGER.info(f"✅ Batch {batch_num}/{total_batches} inserted successfully ({total_inserted}/{len(rows)} total)")
+
+                _LOGGER.info(f"Export complete: {total_inserted}/{len(rows)} statistics records inserted")
+                return total_inserted
+
+            except Exception as err:
+                _LOGGER.error("Error exporting statistics: %s", err, exc_info=True)
+                return 0
+
+        return await self.hass.async_add_executor_job(_export)
+
     async def async_analyze_export_status(self):
         """Analyze what's been exported vs what's available in local database.
 
