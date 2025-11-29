@@ -2455,9 +2455,13 @@ class BigQueryExportService:
                                       AND s.start_ts < :end_ts
                                 """)
 
+                                # Convert datetime to Unix timestamp (same as export method)
+                                start_ts = year_start.timestamp()
+                                end_ts = year_end.timestamp()
+
                                 result = session.execute(
                                     count_query,
-                                    {"start_ts": year_start, "end_ts": year_end}
+                                    {"start_ts": start_ts, "end_ts": end_ts}
                                 ).fetchone()
 
                                 return result[0] if result else 0
