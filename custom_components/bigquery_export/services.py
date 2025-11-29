@@ -2340,30 +2340,47 @@ class BigQueryExportService:
                         }
                         rows.append(bq_row)
 
-                # Upload to BigQuery in batches
+                # Upload to BigQuery using batch load (not streaming)
+                # Streaming API cannot handle data older than 3650 days (10 years)
+                # Must use load_table_from_json for historical data
                 table_id = f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
-                total_inserted = 0
 
-                _LOGGER.info(f"Uploading to BigQuery table: {table_id}")
+                _LOGGER.info(f"Uploading {len(rows)} records to BigQuery table: {table_id}")
+                _LOGGER.info("Using batch load (required for historical data >10 years old)")
 
-                for i in range(0, len(rows), batch_size):
-                    batch = rows[i:i + batch_size]
-                    batch_num = (i // batch_size) + 1
-                    total_batches = (len(rows) + batch_size - 1) // batch_size
+                # Use load_table_from_json for batch loading
+                from google.cloud.bigquery import LoadJobConfig, WriteDisposition
 
-                    _LOGGER.info(f"Inserting batch {batch_num}/{total_batches} ({len(batch)} records)...")
+                job_config = LoadJobConfig(
+                    write_disposition=WriteDisposition.WRITE_APPEND,
+                    # Schema will be auto-detected from table
+                )
 
-                    errors = self._client.insert_rows_json(table_id, batch)
+                try:
+                    load_job = self._client.load_table_from_json(
+                        rows,
+                        table_id,
+                        job_config=job_config
+                    )
 
-                    if errors:
-                        _LOGGER.error(f"Errors inserting batch {batch_num}: {errors}")
-                        # Continue with other batches even if one fails
-                    else:
-                        total_inserted += len(batch)
-                        _LOGGER.info(f"✅ Batch {batch_num}/{total_batches} inserted successfully ({total_inserted}/{len(rows)} total)")
+                    _LOGGER.info(f"Load job started: {load_job.job_id}")
+                    _LOGGER.info("Waiting for load job to complete...")
 
-                _LOGGER.info(f"Export complete: {total_inserted}/{len(rows)} statistics records inserted")
-                return total_inserted
+                    # Wait for job to complete
+                    load_job.result()
+
+                    # Check for errors
+                    if load_job.errors:
+                        _LOGGER.error(f"Load job errors: {load_job.errors}")
+                        return 0
+
+                    _LOGGER.info(f"✅ Load job complete: {load_job.output_rows} rows inserted")
+                    _LOGGER.info(f"Export complete: {load_job.output_rows}/{len(rows)} statistics records inserted")
+                    return load_job.output_rows
+
+                except Exception as load_err:
+                    _LOGGER.error(f"Error during batch load: {load_err}", exc_info=True)
+                    return 0
 
             except Exception as err:
                 _LOGGER.error("Error exporting statistics: %s", err, exc_info=True)
