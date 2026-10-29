@@ -1,0 +1,18 @@
+{
+  "domain": "bigquery_export",
+  "name": "BigQuery Export",
+  "version": "1.2.0",
+  "documentation": "https://github.com/yourusername/ha-bigquery-export",
+  "issue_tracker": "https://github.com/yourusername/ha-bigquery-export/issues",
+  "dependencies": [],
+  "codeowners": ["@yourusername"],
+  "requirements": [
+    "google-cloud-bigquery>=3.0.0",
+    "google-auth>=2.0.0"
+  ],
+  "config_flow": true,
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "after_dependencies": ["recorder"],
+  "quality_scale": "silver"
+}

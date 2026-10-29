@@ -1,14 +1,54 @@
+## START HERE (2026-10-24)
+Open fixes are in docs/FIX_BRIEF_2026-10-24.md — read it first and work the checklist. Consumer context: ../Home-Assistant-Insights/docs/ENERGY_SYSTEM_REFERENCE.md.
+
 # Home Assistant BigQuery Export Integration
 
 ## Project Overview
-Create a Home Assistant custom integration that exports sensor data from the recorder database to Google BigQuery for long-term storage and AI/ML analysis. This will be published as a HACS (Home Assistant Community Store) plugin with enterprise-grade security.
+A Home Assistant custom integration that exports sensor data and statistics from the recorder database to Google BigQuery for long-term storage and analytics. This is a **public, open-source plugin** designed to be published on HACS (Home Assistant Community Store).
+
+**Project Goal:** Provide Home Assistant users with enterprise-grade long-term data storage and BigQuery analytics capabilities.
+
+**Separation of Concerns:** This repository contains **ONLY** the export plugin. All analytics, insights, dashboards, and ML models are in the **Home-Assistant-Insights** project (private repository).
+
+## Current Status
+
+### ✅ Implemented Features (v1.2.0)
+- **Full data export** - States, statistics, and events to BigQuery
+- **Incremental sync** - Daily exports with deduplication
+- **Service account authentication** - Secure OAuth2 with Google Cloud
+- **Configuration UI** - User-friendly config flow in Home Assistant
+- **Monitoring sensors** - Track export status, row counts, errors
+- **Manual export service** - On-demand export via HA service call
+- **Statistics support** - Export 5.7M+ pre-aggregated statistics records
+- **Event tracking** - Export state change events with context
+
+### ✅ ML Prediction Services (January 2026)
+- **HVAC outdoor compressor power predictions** - Zone-specific ML models (v7 unified year-round)
+  - Attic zone: 1,679 training events, MAE 347W
+  - Basement zone: 1,456 training events, MAE 418W
+  - Temperature range: 7-96°F (full year-round coverage)
+  - Hourly feature updates at :05 (after BigQuery export)
+  - REST sensors in Home Assistant for real-time predictions
+
+- **CRITICAL FIX (Jan 11, 2026)**: Fixed 3-5x overestimation bug
+  - **Issue**: Feature updater was calculating residual power and storing it as target variable
+  - **Impact**: Predictions were ~4-5kW instead of ~1kW (included water heater, appliances, etc.)
+  - **Fix**: Removed residual calculation, recreated features tables with input features only
+  - **Result**: Predictions now accurate (~1kW combined at 29.5°F), 75% reduction
+  - **Documentation**: See `cloud_functions/HVAC_ML_OVERESTIMATION_FIX_JAN2026.md`
+
+### 🚧 Planned Features
+- **Entity filtering** - Export only specific entities
+- **Custom schedules** - Configurable export timing
+- **Multi-dataset support** - Export to multiple BigQuery datasets
+- **HACS publication** - Submit to Home Assistant Community Store
+- **ML model improvements** - Mode-aware routing (heating vs cooling), idle detection
 
 ## Architecture
-- **Data Flow**: Home Assistant Recorder DB → Export Service → BigQuery → AI/ML Analysis
+- **Data Flow**: Home Assistant Recorder DB → Export Service → BigQuery → Analytics (separate project)
 - **Authentication**: Google Cloud Service Account with OAuth2
 - **Export Strategy**: Incremental exports with deduplication
-- **Scheduling**: Configurable (weekly/monthly)
-- **Target**: HACS-compatible custom integration
+- **Target**: HACS-compatible custom integration, public repository
 
 ## Technical Requirements
 
@@ -364,4 +404,4 @@ zip -r bigquery_export.zip custom_components/
 6. Test and validate
 7. Prepare for HACS publication
 
-This integration will provide Home Assistant users with enterprise-grade long-term data storage and analytics capabilities, enabling advanced AI/ML analysis of their smart home data.
+This integration provides Home Assistant users with enterprise-grade long-term data storage capabilities. For analytics, insights, dashboards, and ML models built on this exported data, see the **Home-Assistant-Insights** project (private repository).

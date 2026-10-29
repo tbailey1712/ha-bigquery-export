@@ -125,7 +125,7 @@ class BigQueryExportConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry):
         """Create the options flow."""
-        return OptionsFlowHandler(config_entry)
+        return OptionsFlowHandler()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -169,6 +169,10 @@ class InvalidServiceAccountKey(HomeAssistantError):
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for BigQuery Export."""
+
+    def __init__(self) -> None:
+        """Initialize options flow."""
+        super().__init__()
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None

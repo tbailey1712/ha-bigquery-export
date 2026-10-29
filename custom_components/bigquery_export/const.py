@@ -34,6 +34,7 @@ CONF_LAST_EXPORT_TIME = "last_export_time"
 DEFAULT_EXPORT_SCHEDULE = "weekly"
 DEFAULT_BATCH_SIZE = 1000
 DEFAULT_TABLE_ID = "sensor_data"
+DEFAULT_MAX_BYTES_BILLED = 10 * 1024 ** 3  # 10 GB hard cap per query job
 DEFAULT_EXPORT_EVENTS = True
 
 # Event types to export
@@ -71,7 +72,8 @@ BIGQUERY_SCHEMA = [
 
     # State-specific fields (NULL for events)
     {"name": "state", "type": "STRING", "mode": "NULLABLE"},
-    {"name": "state_attributes", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "attributes", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "last_changed", "type": "TIMESTAMP", "mode": "NULLABLE"},
     {"name": "last_updated", "type": "TIMESTAMP", "mode": "NULLABLE"},
 
     # Event-specific fields (NULL for states)
@@ -177,101 +179,11 @@ ATTR_LAST_EXPORT = "last_export"
 ATTR_RECORDS_EXPORTED = "records_exported"
 ATTR_NEXT_EXPORT = "next_export"
 
-# Default entity filtering for data quality (user can override)
-# Priority sensors to always include (examples - users should configure their own)
+# Default entity filtering patterns (examples - users should configure their own via options)
 DEFAULT_PRIORITY_SENSORS = [
-    # HVAC & Climate examples
     'climate.*',
     'sensor.*temperature*',
     'sensor.*energy*',
     'sensor.*power*',
-    
-    # Weather examples  
     'weather.*',
-    
-    # Network essentials
-    'sensor.*download_speed',
-    'sensor.*upload_speed',
-    'sensor.speedtest*',
 ]
-
-# Network sensors to include (selective list)
-NETWORK_SENSORS_TO_KEEP = {
-    'sensor.total_lan_1h_average',
-    'sensor.wan_download_speed',
-    'sensor.wan_upload_speed', 
-    'sensor.total_wan_usage',
-    'sensor.wan_download_utilization',
-    'sensor.wan_upload_utilization',
-    'sensor.speedtest_download',
-    'sensor.speedtest_upload'
-}
-
-# NETWORK NOISE TO ELIMINATE - Aggressive filtering
-EXCLUDE_NETWORK_PATTERNS = [
-    'sensor.firewall_interface_',         # All interface-level data (was 54k+ records each!)
-    'sensor.firewall_gateway_',           # Gateway ping/delay sensors
-    '_packets_per_second',                # Packet-level granularity (too detailed)
-    '_kilobytes_per_second',             # Per-second bandwidth (too frequent)
-    '_inbytes_',                         # Individual interface byte counters
-    '_outbytes_',                        # Individual interface byte counters  
-    '_inpkts_',                          # Individual interface packet counters
-    '_outpkts_',                         # Individual interface packet counters
-    '_stddev',                           # Network standard deviation sensors
-    '_delay',                            # Network delay/ping sensors
-    'sensor.total_internal_inbound_traffic',   # Internal traffic counters
-    'sensor.total_internal_outbound_traffic',  # Internal traffic counters
-    # Legacy network noise patterns
-    'sensor.home_network_speed',
-    'sensor.camera_network_speed', 
-    'sensor.iot_network_speed',
-    'sensor.dmz_network_speed',
-    'sensor.guest_network_speed',
-    'sensor.port_',  # All port sensors
-    'sensor.total_internal_',  # Internal traffic sensors
-    '_peak_mbps',  # Peak sensors update too frequently
-    '_utilization',  # Most utilization sensors (except WAN)
-    '_network_speed',  # Any remaining network speed sensors
-    '_lan_',  # LAN traffic sensors
-    '_traffic_',  # Traffic sensors
-    '_bandwidth_',  # Bandwidth sensors
-    'sensor.unifi_',  # UniFi network sensors (if you have them)
-    'sensor.pfsense_',  # pfSense sensors (except essential ones)
-]
-
-# EXCLUDE BY UNITS (Network-specific)
-EXCLUDE_NETWORK_UNITS = [
-    'packets/s',                         # Packet rate data
-    'kB/s',                             # Per-second bandwidth
-    'MB/s',                             # Per-second bandwidth  
-    'ms',                               # Network latency
-]
-
-# ESSENTIAL NETWORK DATA TO KEEP
-KEEP_NETWORK_ESSENTIALS = {
-    'sensor.connected_clients',          # How many devices connected
-    'sensor.firewall_cpu_usage',        # System health
-    'sensor.firewall_system_load_average_one_minute',  # System performance
-    # Keep any daily/hourly summaries if they exist
-    'sensor.wan_download_daily',         # Daily totals (if you have them)
-    'sensor.wan_upload_daily',           # Daily totals 
-    'sensor.wan_download_monthly',       # Monthly totals
-    'sensor.wan_upload_monthly',         # Monthly totals
-    # Keep any speed test results
-    'sensor.speedtest_download',         # ISP performance monitoring
-    'sensor.speedtest_upload',           # ISP performance monitoring
-}
-
-# OTHER PATTERNS TO EXCLUDE
-EXCLUDE_OTHER_PATTERNS = [
-    # AGGRESSIVE GROW TENT FILTERING - Kill the voltage/current spam
-    'sensor.grow_tent_voltage',           # Kill the voltage spam
-    'sensor.grow_tent_current',           # Kill the current spam  
-    'sensor.grow_tent_current_consumption', # Kill current consumption spam
-]
-
-# Keep only essential grow tent data
-GROW_TENT_ESSENTIALS = {
-    'sensor.grow_tent_today_s_consumption',    # Daily totals only
-    'sensor.grow_tent_this_month_s_consumption', # Monthly totals only
-}
