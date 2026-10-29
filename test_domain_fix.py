@@ -2,7 +2,8 @@
 """Test that the domain column is now included in the query."""
 
 import sys
-sys.path.append('/Users/tbailey/Dev/ha-bigquery-export')
+import os
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from custom_components.bigquery_export.services import BigQueryExportService
 from datetime import datetime, timedelta

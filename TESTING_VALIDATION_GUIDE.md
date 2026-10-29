@@ -296,7 +296,7 @@ custom_components/bigquery_export/
 ```
 
 **Quick Convert**: https://svgtopng.com/
-1. Upload `/Users/tbailey/Dev/ha-bigquery-export/logo.svg`
+1. Upload `logo.svg` from the integration directory
 2. Generate all 4 sizes
 3. Copy to integration folder
 4. Restart HA

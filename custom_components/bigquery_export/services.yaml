@@ -19,7 +19,7 @@ manual_export:
         text:
     end_time:
       name: End Time
-      description: End time for export (ISO format, optional) 
+      description: End time for export (ISO format, optional)
       example: "2024-01-02T00:00:00"
       selector:
         text:
@@ -27,6 +27,52 @@ manual_export:
 incremental_export:
   name: Incremental Export
   description: Export new Home Assistant data since the last export
+
+check_database_retention:
+  name: Check Database Retention
+  description: Query the local recorder database to check data retention period and record count
+
+check_statistics_retention:
+  name: Check Statistics Retention
+  description: Query the local statistics table to check long-term statistics retention
+
+analyze_export_status:
+  name: Analyze Export Status
+  description: Compare local database and BigQuery to show coverage, gaps, and sync status
+
+find_data_gaps:
+  name: Find Data Gaps
+  description: Find time ranges where local data exists but BigQuery data is missing
+  fields:
+    min_gap_hours:
+      name: Minimum Gap Hours
+      description: Minimum gap size in hours to report (default 4)
+      example: 4
+      default: 4
+      selector:
+        number:
+          min: 1
+          max: 168
+          mode: box
+
+estimate_backfill:
+  name: Estimate Backfill
+  description: Estimate the size, time, and cost for a backfill operation
+  fields:
+    start_date:
+      name: Start Date
+      description: Start date for backfill estimate (YYYY-MM-DD)
+      required: true
+      example: "2024-01-01"
+      selector:
+        text:
+    end_date:
+      name: End Date
+      description: End date for backfill estimate (YYYY-MM-DD)
+      required: true
+      example: "2024-12-31"
+      selector:
+        text:
 
 backfill_statistics:
   name: Backfill Statistics
@@ -39,7 +85,7 @@ backfill_statistics:
       selector:
         number:
           min: 2013
-          max: 2025
+          max: 2026
           mode: box
     end_year:
       name: End Year
@@ -48,7 +94,7 @@ backfill_statistics:
       selector:
         number:
           min: 2013
-          max: 2025
+          max: 2026
           mode: box
     dry_run:
       name: Dry Run
@@ -64,5 +110,5 @@ backfill_statistics:
       selector:
         number:
           min: 2013
-          max: 2025
+          max: 2026
           mode: box

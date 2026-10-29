@@ -1,0 +1,38 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "BigQuery Export Configuration",
+        "description": "Configure your BigQuery export settings. For security, store your service account key in secrets.yaml and use !secret reference.",
+        "data": {
+          "project_id": "Google Cloud Project ID",
+          "dataset_id": "BigQuery Dataset ID",
+          "table_id": "BigQuery Table ID",
+          "service_account_key": "Service Account Key (JSON or !secret reference)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to BigQuery",
+      "invalid_auth": "Invalid authentication credentials",
+      "invalid_service_account_key": "Invalid service account key format",
+      "unknown": "Unexpected error occurred"
+    },
+    "abort": {
+      "already_configured": "BigQuery Export is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "BigQuery Export Options",
+        "description": "Update your BigQuery export settings",
+        "data": {
+          "filtering_mode": "Filtering Mode",
+          "entity_filters": "Entity Patterns",
+          "denied_attributes": "Denied Attributes"
+        }
+      }
+    }
+  }
+}

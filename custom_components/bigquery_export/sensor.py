@@ -23,6 +23,21 @@ from .coordinator import BigQueryExportCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+# Read version from manifest.json once at import time
+def _get_version() -> str:
+    """Read the integration version from manifest.json."""
+    import json as _json
+    import pathlib
+    try:
+        manifest = _json.loads(
+            (pathlib.Path(__file__).parent / "manifest.json").read_text()
+        )
+        return manifest.get("version", "0.0.0")
+    except Exception:
+        return "0.0.0"
+
+VERSION = _get_version()
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -36,6 +51,7 @@ async def async_setup_entry(
     # Create sensor instances
     retention_sensor = BigQueryDatabaseRetentionSensor(coordinator, config_entry, service, hass)
     statistics_sensor = BigQueryStatisticsRetentionSensor(coordinator, config_entry, service, hass)
+    statistics_export_sensor = BigQueryStatisticsExportSensor(coordinator, config_entry, service, hass)
     coverage_sensor = BigQueryCoverageSensor(coordinator, config_entry, service, hass)
     gaps_sensor = BigQueryDataGapsSensor(coordinator, config_entry, service, hass)
 
@@ -43,6 +59,7 @@ async def async_setup_entry(
     hass.data[DOMAIN][config_entry.entry_id]["sensors"] = {
         "retention": retention_sensor,
         "statistics": statistics_sensor,
+        "statistics_export": statistics_export_sensor,
         "coverage": coverage_sensor,
         "gaps": gaps_sensor,
     }
@@ -52,6 +69,7 @@ async def async_setup_entry(
         BigQueryExportSensor(coordinator, config_entry),
         retention_sensor,
         statistics_sensor,
+        statistics_export_sensor,
         coverage_sensor,
         gaps_sensor,
     ])
@@ -59,29 +77,50 @@ async def async_setup_entry(
     # Auto-populate sensors on startup
     async def _populate_sensors():
         """Populate all diagnostic sensors on startup."""
+        import time
+        total_start = time.monotonic()
+
+        _LOGGER.info("Sensor population: starting (1/4) database retention query...")
+        t0 = time.monotonic()
         try:
-            # Check database retention
             retention_data = await service.async_check_database_retention()
             if retention_data:
                 await retention_sensor.async_update_data(retention_data)
+        except Exception as err:
+            _LOGGER.warning("Error populating database retention sensor: %s", err)
+        _LOGGER.info("Sensor population: (1/4) database retention done in %.1fs", time.monotonic() - t0)
 
-            # Check statistics retention
+        _LOGGER.info("Sensor population: starting (2/4) statistics retention query...")
+        t0 = time.monotonic()
+        try:
             stats_data = await service.async_check_statistics_retention()
             if stats_data:
                 await statistics_sensor.async_update_data(stats_data)
+        except Exception as err:
+            _LOGGER.warning("Error populating statistics retention sensor: %s", err)
+        _LOGGER.info("Sensor population: (2/4) statistics retention done in %.1fs", time.monotonic() - t0)
 
-            # Analyze coverage
+        _LOGGER.info("Sensor population: starting (3/4) export coverage analysis...")
+        t0 = time.monotonic()
+        try:
             coverage_data = await service.async_analyze_export_status()
             if coverage_data:
                 await coverage_sensor.async_update_data(coverage_data)
+        except Exception as err:
+            _LOGGER.warning("Error populating coverage sensor: %s", err)
+        _LOGGER.info("Sensor population: (3/4) export coverage done in %.1fs", time.monotonic() - t0)
 
-            # Find gaps
+        _LOGGER.info("Sensor population: starting (4/4) data gaps scan...")
+        t0 = time.monotonic()
+        try:
             gaps_data = await service.async_find_data_gaps(4)
             if gaps_data is not None:
                 await gaps_sensor.async_update_data(gaps_data)
-
         except Exception as err:
-            _LOGGER.warning("Error auto-populating sensors on startup: %s", err)
+            _LOGGER.warning("Error populating data gaps sensor: %s", err)
+        _LOGGER.info("Sensor population: (4/4) data gaps done in %.1fs", time.monotonic() - t0)
+
+        _LOGGER.info("Sensor population: all 4 queries complete in %.1fs total", time.monotonic() - total_start)
 
     # Schedule sensor population
     hass.async_create_task(_populate_sensors())
@@ -107,7 +146,7 @@ class BigQueryExportSensor(CoordinatorEntity, SensorEntity):
             name="BigQuery Export",
             manufacturer="Custom",
             model="Data Export Service",
-            sw_version="1.2.0",
+            sw_version=VERSION,
         )
 
     @property
@@ -207,7 +246,7 @@ class BigQueryDatabaseRetentionSensor(SensorEntity):
             name="BigQuery Export",
             manufacturer="Custom",
             model="Data Export Service",
-            sw_version="1.2.0",
+            sw_version=VERSION,
         )
 
     @property
@@ -239,7 +278,7 @@ class BigQueryDatabaseRetentionSensor(SensorEntity):
     async def async_update_data(self, data):
         """Update sensor with new data from service call."""
         self._retention_data = data
-        self.async_write_ha_state()
+        self.async_schedule_update_ha_state()
 
 
 class BigQueryCoverageSensor(SensorEntity):
@@ -272,7 +311,7 @@ class BigQueryCoverageSensor(SensorEntity):
             name="BigQuery Export",
             manufacturer="Custom",
             model="Data Export Service",
-            sw_version="1.2.0",
+            sw_version=VERSION,
         )
 
     @property
@@ -312,7 +351,7 @@ class BigQueryCoverageSensor(SensorEntity):
     async def async_update_data(self, data):
         """Update sensor with new data from service call."""
         self._coverage_data = data
-        self.async_write_ha_state()
+        self.async_schedule_update_ha_state()
 
 
 class BigQueryDataGapsSensor(SensorEntity):
@@ -344,7 +383,7 @@ class BigQueryDataGapsSensor(SensorEntity):
             name="BigQuery Export",
             manufacturer="Custom",
             model="Data Export Service",
-            sw_version="1.2.0",
+            sw_version=VERSION,
         )
 
     @property
@@ -399,7 +438,7 @@ class BigQueryDataGapsSensor(SensorEntity):
     async def async_update_data(self, data):
         """Update sensor with new data from service call."""
         self._gaps_data = data
-        self.async_write_ha_state()
+        self.async_schedule_update_ha_state()
 
 
 class BigQueryStatisticsRetentionSensor(SensorEntity):
@@ -432,7 +471,7 @@ class BigQueryStatisticsRetentionSensor(SensorEntity):
             name="BigQuery Export",
             manufacturer="Custom",
             model="Data Export Service",
-            sw_version="1.2.0",
+            sw_version=VERSION,
         )
 
     @property
@@ -468,4 +507,71 @@ class BigQueryStatisticsRetentionSensor(SensorEntity):
     async def async_update_data(self, data):
         """Update sensor with new data from service call."""
         self._statistics_data = data
-        self.async_write_ha_state()
+        self.async_schedule_update_ha_state()
+
+
+class BigQueryStatisticsExportSensor(SensorEntity):
+    """Sensor showing statistics export status and metrics."""
+
+    _attr_should_poll = False
+    _attr_entity_registry_enabled_default = True
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: BigQueryExportCoordinator,
+        config_entry: ConfigEntry,
+        service,
+        hass: HomeAssistant,
+    ) -> None:
+        """Initialize the sensor."""
+        self._coordinator = coordinator
+        self._config_entry = config_entry
+        self._service = service
+        self._hass = hass
+        self._attr_name = "Statistics Export Status"
+        self._attr_unique_id = f"{config_entry.entry_id}_statistics_export_status"
+        self._attr_icon = "mdi:chart-box-outline"
+        self._attr_device_class = None
+        self._export_data = None
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, config_entry.entry_id)},
+            name="BigQuery Export",
+            manufacturer="Custom",
+            model="Data Export Service",
+            sw_version=VERSION,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return True
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the state of the sensor."""
+        if self._export_data:
+            return self._export_data.get("status", "idle")
+        return "idle"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the state attributes."""
+        if not self._export_data:
+            return {
+                "status": "No exports yet",
+                "info": "Statistics are automatically exported during incremental exports",
+            }
+
+        return {
+            "last_export_time": self._export_data.get("last_export_time"),
+            "last_export_records": self._export_data.get("last_export_records", 0),
+            "total_exports": self._export_data.get("total_exports", 0),
+            "last_error": self._export_data.get("last_error"),
+            "info": "Updated automatically during each incremental export",
+        }
+
+    async def async_update_data(self, data):
+        """Update sensor with new data from export process."""
+        self._export_data = data
+        self.async_schedule_update_ha_state()

@@ -4,7 +4,7 @@
 
 ### Via HACS (Recommended)
 1. HACS → Integrations → ⋮ → Custom repositories
-2. Add: `https://github.com/tbailey1712/ha-bigquery-export`
+2. Add: `https://github.com/yourusername/ha-bigquery-export`
 3. Category: Integration
 4. Install → Restart Home Assistant
 
@@ -239,9 +239,9 @@ LIMIT 20
 
 ## Support
 
-- **Documentation:** [GitHub README](https://github.com/tbailey1712/ha-bigquery-export)
-- **Issues:** [GitHub Issues](https://github.com/tbailey1712/ha-bigquery-export/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/tbailey1712/ha-bigquery-export/discussions)
+- **Documentation:** [GitHub README](https://github.com/yourusername/ha-bigquery-export)
+- **Issues:** [GitHub Issues](https://github.com/yourusername/ha-bigquery-export/issues)
+- **Discussions:** [GitHub Discussions](https://github.com/yourusername/ha-bigquery-export/discussions)
 
 ## Next Steps
 

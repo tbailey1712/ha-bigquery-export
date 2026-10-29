@@ -10,16 +10,12 @@ import shutil
 from datetime import datetime, timedelta
 from typing import Any
 
-import yaml
 from google.cloud import bigquery
 from google.oauth2 import service_account
 from sqlalchemy import text
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers import area_registry as ar
-from homeassistant.helpers import label_registry as lr
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -33,17 +29,11 @@ from .const import (
     CONF_SERVICE_ACCOUNT_KEY,
     CONF_TABLE_ID,
     DEFAULT_BATCH_SIZE,
+    DEFAULT_MAX_BYTES_BILLED,
     DEFAULT_TABLE_ID,
     DOMAIN,
     FILTERING_MODE_EXCLUDE,
     FILTERING_MODE_INCLUDE,
-    DEFAULT_PRIORITY_SENSORS,
-    NETWORK_SENSORS_TO_KEEP,
-    EXCLUDE_NETWORK_PATTERNS,
-    EXCLUDE_NETWORK_UNITS,
-    KEEP_NETWORK_ESSENTIALS,
-    EXCLUDE_OTHER_PATTERNS,
-    GROW_TENT_ESSENTIALS,
     CONF_EXPORT_EVENTS,
     CONF_EVENT_TYPES,
     DEFAULT_EXPORT_EVENTS,
@@ -54,469 +44,109 @@ from .const import (
     EVENT_TYPE_STATE_CHANGED,
     EVENT_TYPE_CALL_SERVICE,
 )
-
-_LOGGER = logging.getLogger(__name__)
-
-
-# Import utility functions
+from .bigquery_ops import build_merge_query
+from .features import (
+    safe_float,
+    extract_room_from_entity,
+    categorize_device,
+    extract_domain_features,
+    compute_time_features,
+    encode_cyclic_time,
+    infer_occupancy,
+    get_entity_metadata,
+    prefetch_registries,
+)
 from .utils import (
     _resolve_secret,
     validate_bigquery_identifiers,
     validate_service_account_key,
     should_export_entity,
     sanitize_attributes,
-    log_security_event
+    log_security_event,
 )
 
-
-# ============================================================================
-# PHASE 1: FEATURE EXTRACTION FUNCTIONS (2025-11-10)
-# ============================================================================
-
-def safe_float(value: Any) -> float | None:
-    """Safely convert value to float, return None if not possible."""
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return None
+_LOGGER = logging.getLogger(__name__)
 
 
-def extract_room_from_entity(entity_id: str, area_name: str | None = None) -> str | None:
-    """Extract room name from entity_id or area_name.
-
-    Examples:
-        sensor.awair_temperature -> None (no room in entity)
-        sensor.airthings_master_bedroom_temperature -> Master Bedroom
-        sensor.multisensor_basement_main_temperature -> Basement Main
-        area_name='Kitchen' -> Kitchen
-    """
-    if area_name:
-        return area_name
-
-    # Extract room from entity_id
-    # Pattern: sensor.device_ROOM_attribute
-    parts = entity_id.split('_')
-
-    # Skip domain and device name, look for room indicators
-    room_keywords = ['bedroom', 'bathroom', 'kitchen', 'basement', 'attic',
-                     'living', 'dining', 'family', 'office', 'garage', 'front']
-
-    room_parts = []
-    for i, part in enumerate(parts):
-        if part.lower() in room_keywords:
-            # Include this part and potentially next part (e.g., "master bedroom")
-            room_parts.append(part.title())
-            if i + 1 < len(parts) and parts[i + 1].lower() in room_keywords:
-                room_parts.append(parts[i + 1].title())
-                break
-            break
-
-    return ' '.join(room_parts) if room_parts else None
-
-
-def categorize_device(entity_id: str, domain: str, attributes: dict[str, Any]) -> str | None:
-    """Categorize device based on entity_id, domain, and attributes.
-
-    Categories:
-        - temperature
-        - humidity
-        - power
-        - energy
-        - air_quality (CO2, VOC, PM2.5, radon)
-        - hvac
-        - motion
-        - door_window
-        - light
-        - other
-    """
-    entity_lower = entity_id.lower()
-    device_class = attributes.get('device_class', '').lower()
-
-    # Check device_class first (most reliable)
-    if device_class in ['temperature']:
-        return 'temperature'
-    elif device_class in ['humidity']:
-        return 'humidity'
-    elif device_class in ['power']:
-        return 'power'
-    elif device_class in ['energy']:
-        return 'energy'
-    elif device_class in ['motion', 'occupancy']:
-        return 'motion'
-    elif device_class in ['door', 'window', 'opening']:
-        return 'door_window'
-
-    # Check domain
-    if domain == 'climate':
-        return 'hvac'
-    elif domain == 'light':
-        return 'light'
-
-    # Check entity_id patterns
-    if any(x in entity_lower for x in ['temperature', 'temp']):
-        return 'temperature'
-    elif any(x in entity_lower for x in ['humidity', 'humid']):
-        return 'humidity'
-    elif 'power' in entity_lower and 'power_factor' not in entity_lower:
-        return 'power'
-    elif 'energy' in entity_lower:
-        return 'energy'
-    elif any(x in entity_lower for x in ['co2', 'carbon_dioxide', 'voc', 'pm2', 'pm10', 'radon', 'air_quality']):
-        return 'air_quality'
-    elif any(x in entity_lower for x in ['hvac', 'thermostat', 'climate', 'furnace', 'heat_pump']):
-        return 'hvac'
-    elif any(x in entity_lower for x in ['motion', 'occupancy', 'presence']):
-        return 'motion'
-    elif any(x in entity_lower for x in ['door', 'window']):
-        return 'door_window'
-    elif any(x in entity_lower for x in ['light', 'lamp', 'bulb']):
-        return 'light'
-
-    return 'other'
-
-
-def extract_domain_features(
-    entity_id: str,
-    state: str,
-    attributes: dict[str, Any],
-    domain: str,
-    area_name: str | None = None
+def _build_state_record(
+    row,
+    attributes: dict,
+    last_changed_iso: str | None,
+    last_updated_iso: str | None,
+    domain: str | None,
+    friendly_name: str,
+    unit_of_measurement: str | None,
+    entity_metadata: dict[str, Any],
+    time_features: dict[str, Any],
+    domain_features: dict[str, Any],
+    cyclic_time: dict[str, float],
+    occupancy_score: float | None,
+    occupancy_confidence: str | None,
+    export_timestamp: str,
 ) -> dict[str, Any]:
-    """Extract all domain-specific features from entity state and attributes.
+    """Build a unified timeline record for a state row.
 
-    Returns dict with keys matching BIGQUERY_SCHEMA field names.
+    Returns a dict matching the MERGE_COLUMNS schema, with record_id,
+    record_type, and timestamp populated for state records.
     """
-    features = {
-        "state_numeric": None,
-        "temperature_value": None,
-        "humidity_value": None,
-        "power_value": None,
-        "energy_value": None,
-        "room": None,
-        "device_category": None,
-        "hvac_mode": None,
-        "hvac_action": None,
-        "target_temperature": None,
-        "current_temperature": None,
-        "fan_mode": None,
+    lc_ts = last_changed_iso or last_updated_iso
+    record_id = f"state_{row.entity_id}_{int(row.last_changed_ts)}" if row.last_changed_ts else f"state_{row.entity_id}_{int(row.last_updated_ts or 0)}"
+
+    record = {
+        "record_id": record_id,
+        "timestamp": lc_ts,
+        "record_type": "state",
+        "entity_id": row.entity_id,
+        "state": row.state,
+        "attributes": json.dumps(attributes) if attributes else None,
+        "last_changed": last_changed_iso,
+        "last_updated": last_updated_iso,
+        "context_id": row.context_id,
+        "context_user_id": row.context_user_id,
+        "domain": domain,
+        "friendly_name": friendly_name,
+        "unit_of_measurement": unit_of_measurement,
+        "area_id": entity_metadata["area_id"],
+        "area_name": entity_metadata["area_name"],
+        "event_type": None,
+        "event_data": None,
+        "triggered_by": None,
+        "hour_of_day": time_features.get("hour_of_day"),
+        "day_of_week": time_features.get("day_of_week"),
+        "is_weekend": time_features.get("is_weekend"),
+        "is_night": time_features.get("is_night"),
+        "time_of_day": time_features.get("time_of_day"),
+        "month": time_features.get("month"),
+        "season": time_features.get("season"),
+        "state_changed": time_features.get("state_changed"),
+        "state_numeric": domain_features.get("state_numeric"),
+        "temperature_value": domain_features.get("temperature_value"),
+        "humidity_value": domain_features.get("humidity_value"),
+        "power_value": domain_features.get("power_value"),
+        "energy_value": domain_features.get("energy_value"),
+        "room": domain_features.get("room"),
+        "device_category": domain_features.get("device_category"),
+        "hvac_mode": domain_features.get("hvac_mode"),
+        "hvac_action": domain_features.get("hvac_action"),
+        "target_temperature": domain_features.get("target_temperature"),
+        "current_temperature": domain_features.get("current_temperature"),
+        "fan_mode": domain_features.get("fan_mode"),
+        "hour_sin": cyclic_time.get("hour_sin"),
+        "hour_cos": cyclic_time.get("hour_cos"),
+        "day_sin": cyclic_time.get("day_sin"),
+        "day_cos": cyclic_time.get("day_cos"),
+        "state_delta": None,
+        "state_derivative": None,
+        "time_since_last_change": None,
+        "occupancy_score": occupancy_score,
+        "occupancy_confidence": occupancy_confidence,
+        "export_timestamp": export_timestamp,
     }
 
-    # 1. Parse numeric state
-    features["state_numeric"] = safe_float(state)
+    if entity_metadata["labels"]:
+        record["labels"] = entity_metadata["labels"]
 
-    # 2. Extract room and category
-    features["room"] = extract_room_from_entity(entity_id, area_name)
-    features["device_category"] = categorize_device(entity_id, domain, attributes)
-
-    # 3. Domain-specific extractions
-    category = features["device_category"]
-    state_num = features["state_numeric"]
-
-    if category == 'temperature' and state_num is not None:
-        features["temperature_value"] = state_num
-
-    elif category == 'humidity' and state_num is not None:
-        features["humidity_value"] = state_num
-
-    elif category == 'power' and state_num is not None:
-        features["power_value"] = state_num
-
-    elif category == 'energy' and state_num is not None:
-        features["energy_value"] = state_num
-
-    elif category == 'hvac' or domain == 'climate':
-        # Extract HVAC-specific attributes
-        # For climate entities, the mode is usually in the state field
-        features["hvac_mode"] = attributes.get('hvac_mode') or (state if domain == 'climate' and state not in ['unavailable', 'unknown'] else None)
-        features["hvac_action"] = attributes.get('hvac_action')
-        features["target_temperature"] = safe_float(attributes.get('temperature'))
-        features["current_temperature"] = safe_float(attributes.get('current_temperature'))
-        features["fan_mode"] = attributes.get('fan_mode')
-
-        # If state is a temperature, use it
-        if state_num is not None and features["current_temperature"] is None:
-            features["current_temperature"] = state_num
-
-    return features
-
-
-def compute_time_features(timestamp: datetime, last_updated: datetime = None) -> dict[str, Any]:
-    """Compute time-based features for ML from a timestamp.
-
-    Args:
-        timestamp: Datetime object to extract features from (last_changed)
-        last_updated: Optional last_updated timestamp for state_changed detection
-
-    Returns:
-        Dictionary with time-based features
-    """
-    hour = timestamp.hour
-    day_of_week = timestamp.weekday()  # 0=Monday, 6=Sunday
-    month = timestamp.month  # 1-12
-
-    # Determine time of day
-    if 6 <= hour < 12:
-        time_of_day = "morning"
-    elif 12 <= hour < 17:
-        time_of_day = "afternoon"
-    elif 17 <= hour < 21:
-        time_of_day = "evening"
-    else:
-        time_of_day = "night"
-
-    # Determine season (Northern Hemisphere)
-    if month in (12, 1, 2):
-        season = "winter"
-    elif month in (3, 4, 5):
-        season = "spring"
-    elif month in (6, 7, 8):
-        season = "summer"
-    else:  # 9, 10, 11
-        season = "fall"
-
-    # State changed = last_changed differs from last_updated
-    # If they're the same, it was just an attribute update, not a state change
-    state_changed = True
-    if last_updated:
-        # Compare timestamps (allow 1 second tolerance for rounding)
-        state_changed = abs((timestamp - last_updated).total_seconds()) > 1
-
-    return {
-        "hour_of_day": hour,
-        "day_of_week": day_of_week,
-        "is_weekend": day_of_week >= 5,  # Saturday=5, Sunday=6
-        "is_night": hour < 6 or hour >= 21,  # 9pm-6am
-        "time_of_day": time_of_day,
-        "month": month,
-        "season": season,
-        "state_changed": state_changed,
-    }
-
-
-# ============================================================================
-# PHASE 2: ADVANCED FEATURE EXTRACTION (2025-11-10)
-# ============================================================================
-
-def encode_cyclic_time(timestamp: datetime) -> dict[str, float]:
-    """Encode time cyclically using sin/cos for ML.
-
-    Why: Prevents hour 23 and hour 0 being treated as far apart in ML models.
-    ML models treat continuous features linearly, so hour=23 and hour=0 would
-    appear to be 23 units apart. Using sin/cos encoding, they're correctly
-    represented as adjacent points on a circle.
-
-    Args:
-        timestamp: Datetime object to extract features from
-
-    Returns:
-        Dictionary with cyclic encodings: hour_sin, hour_cos, day_sin, day_cos
-    """
-    import math
-
-    hour = timestamp.hour
-    day_of_week = timestamp.weekday()
-
-    # Encode hour (0-23) as point on unit circle
-    hour_rad = 2 * math.pi * hour / 24
-
-    # Encode day (0-6) as point on unit circle
-    day_rad = 2 * math.pi * day_of_week / 7
-
-    return {
-        "hour_sin": math.sin(hour_rad),
-        "hour_cos": math.cos(hour_rad),
-        "day_sin": math.sin(day_rad),
-        "day_cos": math.cos(day_rad),
-    }
-
-
-def infer_occupancy(
-    co2: float | None,
-    motion_recently: bool,
-    power: float | None,
-    room: str | None
-) -> tuple[float | None, str | None]:
-    """Infer occupancy probability from multiple signals.
-
-    Uses weighted combination of:
-    - CO2 levels (strongest indicator, weight=0.5)
-    - Motion detection (weight=0.3)
-    - Power consumption (weight=0.2)
-
-    Args:
-        co2: CO2 level in ppm (None if unavailable)
-        motion_recently: True if motion detected in last 10 minutes
-        power: Power consumption in watts (None if unavailable)
-        room: Room name (reserved for future use)
-
-    Returns:
-        Tuple of (occupancy_score: 0-1, confidence: high/medium/low)
-        Returns (None, None) if no signals available
-    """
-    signals = []
-    weights = []
-
-    # CO2 signal (strongest indicator)
-    if co2 is not None:
-        if co2 > 800:
-            signals.append(1.0)  # Definitely occupied
-            weights.append(0.5)
-        elif co2 > 600:
-            signals.append(0.7)  # Probably occupied
-            weights.append(0.5)
-        elif co2 < 450:
-            signals.append(0.0)  # Definitely not occupied
-            weights.append(0.5)
-        else:
-            signals.append(0.3)  # Likely not occupied
-            weights.append(0.3)
-
-    # Motion signal
-    if motion_recently:
-        signals.append(1.0)
-        weights.append(0.3)
-
-    # Power signal (moderate indicator)
-    if power is not None and power > 50:  # More than idle power
-        signals.append(0.6)
-        weights.append(0.2)
-
-    if not signals:
-        return None, None
-
-    # Weighted average
-    score = sum(s * w for s, w in zip(signals, weights)) / sum(weights)
-
-    # Confidence based on number of signals
-    if len(signals) >= 2:
-        confidence = "high"
-    elif len(signals) == 1 and weights[0] >= 0.5:
-        confidence = "medium"
-    else:
-        confidence = "low"
-
-    return score, confidence
-
-
-def get_entity_metadata(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
-    """Get entity metadata from registries (labels, areas).
-
-    Falls back to parent device metadata if entity doesn't have explicit values.
-
-    This function is called from the executor thread, so it uses synchronous
-    registry access methods which are thread-safe.
-
-    Args:
-        hass: Home Assistant instance
-        entity_id: The entity ID to look up
-
-    Returns:
-        Dictionary with area_id, area_name, and labels (list of label names)
-    """
-    metadata = {
-        "area_id": None,
-        "area_name": None,
-        "labels": [],
-    }
-
-    try:
-        # Get registries (async_get returns the registry itself synchronously)
-        entity_registry = er.async_get(hass)
-        area_registry = ar.async_get(hass)
-        label_registry = lr.async_get(hass)
-
-        # Import device registry for fallback
-        from homeassistant.helpers import device_registry as dr
-        device_registry = dr.async_get(hass)
-
-        # Look up entity entry (this is a dict lookup, not async)
-        entity_entry = entity_registry.async_get(entity_id)
-
-        if entity_entry:
-            # Get area information (entity first, then device fallback)
-            area_id = entity_entry.area_id
-
-            # If entity doesn't have an area, try to get it from the device
-            if not area_id and entity_entry.device_id:
-                device_entry = device_registry.async_get(entity_entry.device_id)
-                if device_entry and device_entry.area_id:
-                    area_id = device_entry.area_id
-
-            if area_id:
-                metadata["area_id"] = area_id
-                # Get area entry - areas is a dict-like object
-                area_entry = area_registry.areas.get(area_id)
-                if area_entry:
-                    metadata["area_name"] = area_entry.name
-
-            # Get label names (entity first, then device fallback)
-            label_ids = set(entity_entry.labels) if entity_entry.labels else set()
-
-            # If entity doesn't have labels, try to get them from the device
-            if not label_ids and entity_entry.device_id:
-                device_entry = device_registry.async_get(entity_entry.device_id)
-                if device_entry and device_entry.labels:
-                    label_ids = set(device_entry.labels)
-
-            # Resolve label IDs to names - labels is a dict-like object
-            if label_ids:
-                label_names = []
-                for label_id in label_ids:
-                    label_entry = label_registry.labels.get(label_id)
-                    if label_entry and label_entry.name:
-                        # Ensure label name is valid (no control characters, valid UTF-8)
-                        label_name = str(label_entry.name).strip()
-                        if label_name:  # Only add non-empty names
-                            label_names.append(label_name)
-                metadata["labels"] = label_names
-
-    except Exception as err:
-        _LOGGER.debug("Could not get metadata for entity %s: %s", entity_id, err)
-
-    return metadata
-
-
-def should_export_entity_legacy(entity_id: str, domain: str, unit_of_measurement: str = None) -> bool:
-    """Legacy entity filtering - to be replaced with allowlist approach."""
-    
-    # Always include priority sensors
-    if entity_id in DEFAULT_PRIORITY_SENSORS:
-        return True
-    
-    # Include selective network sensors from legacy list
-    if entity_id in NETWORK_SENSORS_TO_KEEP:
-        return True
-    
-    # Include essential network sensors
-    if entity_id in KEEP_NETWORK_ESSENTIALS:
-        return True
-    
-    # Include essential grow tent sensors only
-    if entity_id in GROW_TENT_ESSENTIALS:
-        return True
-        
-    # Exclude by unit of measurement (network noise by units)
-    if unit_of_measurement and unit_of_measurement in EXCLUDE_NETWORK_UNITS:
-        return False
-        
-    # Exclude network noise patterns (aggressive filtering)
-    for pattern in EXCLUDE_NETWORK_PATTERNS:
-        if pattern in entity_id:
-            return False
-    
-    # Exclude other noisy patterns (grow tent, etc.)
-    for pattern in EXCLUDE_OTHER_PATTERNS:
-        if pattern in entity_id:
-            return False
-    
-    # Include all non-network sensors by default
-    if not entity_id.startswith('sensor.') or 'network' not in entity_id:
-        return True
-
-    # Exclude remaining network sensors (the noisy ones)
-    return False
+    return record
 
 
 def parse_event_data(event_type: str, event_data_json: str) -> tuple[str | None, str | None, dict[str, Any]]:
@@ -677,6 +307,7 @@ class BigQueryExportService:
         self._client: bigquery.Client | None = None
         self._table_ref: bigquery.TableReference | None = None
         self._last_export_count: int = 0
+        self._table_verified: bool = False
 
     def _should_export_events(self) -> bool:
         """Check if events export is enabled in configuration."""
@@ -698,51 +329,60 @@ class BigQueryExportService:
             )
         return self.config.get(CONF_EVENT_TYPES, DEFAULT_EVENT_TYPES)
 
+    @property
+    def _fq_table(self) -> str:
+        """Return validated fully-qualified BigQuery table name for use in SQL."""
+        p = self._table_ref.project
+        d = self._table_ref.dataset_id
+        t = self._table_ref.table_id
+        validate_bigquery_identifiers(p, d, t)
+        return f"`{p}.{d}.{t}`"
+
     async def async_setup(self) -> None:
         """Set up the BigQuery client."""
         try:
             # Resolve secret reference if needed
             service_account_key = _resolve_secret(self.hass, self.config[CONF_SERVICE_ACCOUNT_KEY])
-            
+
             # Validate service account key
             service_account_info = validate_service_account_key(service_account_key)
-            
+
             # Validate BigQuery identifiers
             validate_bigquery_identifiers(
                 self.config[CONF_PROJECT_ID],
                 self.config[CONF_DATASET_ID],
                 self.config.get(CONF_TABLE_ID, DEFAULT_TABLE_ID)
             )
-            
-            # Create credentials
-            credentials = service_account.Credentials.from_service_account_info(
-                service_account_info
-            )
-            
-            # Initialize BigQuery client
-            self._client = bigquery.Client(
-                credentials=credentials,
-                project=self.config[CONF_PROJECT_ID]
-            )
-            
+
+            # Create credentials and client in executor (blocking I/O)
+            def _create_client():
+                credentials = service_account.Credentials.from_service_account_info(
+                    service_account_info
+                )
+                return bigquery.Client(
+                    credentials=credentials,
+                    project=self.config[CONF_PROJECT_ID]
+                )
+
+            self._client = await self.hass.async_add_executor_job(_create_client)
+
             # Set up table reference
             dataset_id = self.config[CONF_DATASET_ID]
             table_id = self.config.get(CONF_TABLE_ID, DEFAULT_TABLE_ID)
             self._table_ref = self._client.dataset(dataset_id).table(table_id)
-            
+
             # Ensure table exists
             await self._ensure_table_exists()
-            
-            # Log security event
+
             log_security_event(
                 self.hass,
                 "bigquery_connection_success",
                 {"project_id": self.config[CONF_PROJECT_ID]},
                 "info"
             )
-            
+
             _LOGGER.info("BigQuery export service initialized successfully")
-            
+
         except ValueError as err:
             _LOGGER.error("Invalid configuration: %s", err)
             log_security_event(
@@ -763,7 +403,13 @@ class BigQueryExportService:
             raise
 
     async def _ensure_table_exists(self) -> None:
-        """Ensure the BigQuery table exists with proper schema."""
+        """Ensure the BigQuery table exists with proper schema.
+
+        Uses a cached flag to avoid checking on every export.
+        """
+        if self._table_verified:
+            return
+
         def _create_or_update_table():
             from google.api_core import exceptions as gcp_exceptions
 
@@ -805,10 +451,13 @@ class BigQueryExportService:
                 # Create table
                 table = bigquery.Table(self._table_ref, schema=schema)
 
-                # Set up partitioning and clustering for unified timeline
+                # Set up partitioning and clustering for unified timeline.
+                # Partition by last_changed — it's the meaningful time dimension for
+                # state records and is what the MERGE ON clause matches against.
+                # (timestamp is only set for event records, not states.)
                 table.time_partitioning = bigquery.TimePartitioning(
                     type_=bigquery.TimePartitioningType.DAY,
-                    field="timestamp"  # Unified timestamp field
+                    field="last_changed"
                 )
                 table.clustering_fields = ["record_type", "domain", "entity_id"]  # Optimize for record_type queries
 
@@ -819,6 +468,7 @@ class BigQueryExportService:
 
         # Run in executor to avoid blocking
         await self.hass.async_add_executor_job(_create_or_update_table)
+        self._table_verified = True
 
     async def async_manual_export(
         self, 
@@ -962,7 +612,7 @@ class BigQueryExportService:
                 _LOGGER.info("Chunk %d/%d completed: %s records", chunk_count, total_chunks, chunk_records)
                 
                 # Update last export time after successful chunk
-                await self._update_last_export_time(current_end)
+                await self._update_config_entry(current_end.isoformat())
                 
                 # Move to next chunk (going backwards in time)
                 current_end = current_start
@@ -994,11 +644,12 @@ class BigQueryExportService:
             # Query BigQuery to get the latest export_timestamp
             query = f"""
                 SELECT MAX(export_timestamp) as last_export
-                FROM `{self._table_ref.project}.{self._table_ref.dataset_id}.{self._table_ref.table_id}`
+                FROM {self._fq_table}
             """
             
             def _query():
-                query_job = self._client.query(query)
+                job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                query_job = self._client.query(query, job_config=job_config)
                 results = query_job.result()
                 for row in results:
                     return row.last_export
@@ -1017,20 +668,14 @@ class BigQueryExportService:
             _LOGGER.warning("Could not determine last export time: %s", err)
             return None
 
-    async def _update_last_export_time(self, export_time: datetime) -> None:
-        """Update the last export time in our tracking."""
-        # For now, this is handled by the export_timestamp column in BigQuery
-        # In the future, we could also store this in Home Assistant config
-        pass
-
     async def async_incremental_export(self) -> bool:
         """Perform an incremental export based on last export time."""
         _LOGGER.info("Starting incremental export")
-        
+
         try:
             # Get last export time from persistent storage
             last_export_time = self.config.get(CONF_LAST_EXPORT_TIME)
-            
+
             if last_export_time:
                 try:
                     start_time = datetime.fromisoformat(last_export_time)
@@ -1041,44 +686,94 @@ class BigQueryExportService:
                 # First export, get data from the last 7 days
                 start_time = dt_util.utcnow() - timedelta(days=7)
                 _LOGGER.info("First incremental export, starting from 7 days ago")
-            
+
             end_time = dt_util.utcnow()
-            
+
             # Ensure we don't have gaps - subtract 1 minute from start time for overlap
             start_time = start_time - timedelta(minutes=1)
-            
+
             _LOGGER.info("Incremental export range: %s to %s", start_time, end_time)
-            
+
             records_exported = await self._export_data_range(start_time, end_time)
-            
+
             # Only update last export time if export was successful
             if records_exported >= 0:  # Even 0 records is a successful export
-                self.config[CONF_LAST_EXPORT_TIME] = end_time.isoformat()
-                # Persist the updated config
-                await self._update_config_entry()
-            
+                # Update the config entry with new last export time
+                await self._update_config_entry(end_time.isoformat())
+
             _LOGGER.info("Incremental export completed: %d records exported", records_exported)
             return True
-            
+
         except Exception as err:
             _LOGGER.error("Error during incremental export: %s", err)
             return False
 
-    async def _update_config_entry(self) -> None:
-        """Update the config entry with current configuration."""
-        def _update():
-            # Update config entry in Home Assistant
-            self.hass.config_entries.async_update_entry(
-                # Find the config entry for our integration
-                next(
-                    entry for entry in self.hass.config_entries.async_entries(DOMAIN)
-                    if entry.data.get(CONF_PROJECT_ID) == self.config[CONF_PROJECT_ID]
-                ),
-                data=self.config
-            )
-        
-        # Run in main thread
-        self.hass.add_job(_update)
+    async def _update_config_entry(self, last_export_time: str) -> None:
+        """Update the config entry with new last export time.
+
+        Args:
+            last_export_time: ISO format timestamp of last export
+        """
+        if not self.entry:
+            _LOGGER.warning("No config entry available to update last export time")
+            return
+
+        # Create a mutable copy of the config data
+        new_data = dict(self.entry.data)
+        new_data[CONF_LAST_EXPORT_TIME] = last_export_time
+
+        # Update the config entry
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data=new_data
+        )
+
+        # Update our local reference to the config
+        self.config = new_data
+
+        _LOGGER.debug("Updated last export time to: %s", last_export_time)
+
+    async def _update_statistics_export_sensor(
+        self, status: str, records: int, error: str | None
+    ) -> None:
+        """Update the statistics export sensor with latest export metrics.
+
+        Args:
+            status: Export status ('success' or 'failed')
+            records: Number of records exported
+            error: Error message if failed, None if successful
+        """
+        try:
+            # Get the sensor from hass.data
+            entry_id = self.entry.entry_id if self.entry else None
+            if not entry_id or DOMAIN not in self.hass.data:
+                return
+
+            sensors = self.hass.data[DOMAIN].get(entry_id, {}).get("sensors", {})
+            statistics_export_sensor = sensors.get("statistics_export")
+
+            if not statistics_export_sensor:
+                _LOGGER.debug("Statistics export sensor not found, skipping update")
+                return
+
+            # Get existing data to track total exports
+            current_data = statistics_export_sensor._export_data or {}
+            total_exports = current_data.get("total_exports", 0)
+
+            # Update sensor data
+            sensor_data = {
+                "status": status,
+                "last_export_time": dt_util.utcnow().isoformat(),
+                "last_export_records": records,
+                "total_exports": total_exports + 1,
+                "last_error": error,
+            }
+
+            await statistics_export_sensor.async_update_data(sensor_data)
+            _LOGGER.debug("Updated statistics export sensor: %s (%d records)", status, records)
+
+        except Exception as err:
+            _LOGGER.warning("Failed to update statistics export sensor: %s", err)
 
     async def _query_events(
         self,
@@ -1233,6 +928,33 @@ class BigQueryExportService:
 
             _LOGGER.info("Converted %d events to timeline records", len(event_records))
 
+        # Export statistics for this time range (Phase 5 integration)
+        statistics_count = 0
+        statistics_error = None
+        try:
+            if status_callback:
+                status_callback("exporting", "Exporting statistics...")
+            statistics_count = await self.async_export_statistics(start_time, end_time)
+            _LOGGER.info("Exported %d statistics records for time range", statistics_count)
+
+            # Update statistics export sensor
+            await self._update_statistics_export_sensor(
+                status="success",
+                records=statistics_count,
+                error=None
+            )
+        except Exception as err:
+            _LOGGER.error("Failed to export statistics: %s", err)
+            statistics_error = str(err)
+            # Don't fail the entire export if statistics fail - log and continue
+
+            # Update sensor with error
+            await self._update_statistics_export_sensor(
+                status="failed",
+                records=0,
+                error=str(err)
+            )
+
         def _query_and_export():
             total_records = 0
 
@@ -1255,6 +977,11 @@ class BigQueryExportService:
                 # Convert our datetime range to Unix timestamps
                 start_timestamp = start_time.timestamp()
                 end_timestamp = end_time.timestamp()
+
+                # Pre-compute partition date range for MERGE partition pruning.
+                # 1-day buffer on each side handles timezone edge cases near midnight.
+                _batch_partition_start = (start_time - timedelta(days=1)).strftime('%Y-%m-%d')
+                _batch_partition_end = (end_time + timedelta(days=1)).strftime('%Y-%m-%d')
                 
                 # Check how many records we have in this time range
                 test_query = text("SELECT COUNT(*) as count FROM states WHERE last_updated_ts >= :start_ts AND last_updated_ts < :end_ts")
@@ -1292,7 +1019,7 @@ class BigQueryExportService:
                     
                     if status_callback:
                         status_callback("exporting", f"Creating {estimated_gb:.1f}GB export file for {test_count:,} records...")
-                    return self._bulk_export_via_file(session, start_timestamp, end_timestamp, status_callback, event_records, export_timestamp)
+                    return self._bulk_export_via_file(session, start_timestamp, end_timestamp, status_callback, event_records, export_timestamp, registries)
                 else:
                     _LOGGER.info("Using batch processing for %d records", test_count)
                     if status_callback:
@@ -1400,7 +1127,7 @@ class BigQueryExportService:
                     friendly_name = attributes.get('friendly_name', row.entity_id)
 
                     # Get entity metadata (labels and areas)
-                    entity_metadata = get_entity_metadata(self.hass, row.entity_id)
+                    entity_metadata = get_entity_metadata(self.hass, row.entity_id, registries)
 
                     # Compute time-based features for ML
                     time_features = compute_time_features(last_changed, last_updated) if last_changed else {}
@@ -1425,60 +1152,24 @@ class BigQueryExportService:
                     # access to recent history within the export window
 
                     # Create BigQuery row (convert datetime objects to ISO strings)
-                    bq_row = {
-                        "entity_id": row.entity_id,
-                        "state": row.state,
-                        "attributes": json.dumps(attributes) if attributes else None,  # Convert to JSON string
-                        "last_changed": last_changed.isoformat() if last_changed else None,
-                        "last_updated": last_updated.isoformat() if last_updated else None,
-                        "context_id": row.context_id,
-                        "context_user_id": row.context_user_id,
-                        "domain": domain,
-                        "friendly_name": friendly_name,
-                        "unit_of_measurement": unit_of_measurement,
-                        "area_id": entity_metadata["area_id"],
-                        "area_name": entity_metadata["area_name"],
-                        # Time features
-                        "hour_of_day": time_features.get("hour_of_day"),
-                        "day_of_week": time_features.get("day_of_week"),
-                        "is_weekend": time_features.get("is_weekend"),
-                        "is_night": time_features.get("is_night"),
-                        "time_of_day": time_features.get("time_of_day"),
-                        "month": time_features.get("month"),
-                        "season": time_features.get("season"),
-                        "state_changed": time_features.get("state_changed"),
-                        # PHASE 1: Domain features
-                        "state_numeric": domain_features.get("state_numeric"),
-                        "temperature_value": domain_features.get("temperature_value"),
-                        "humidity_value": domain_features.get("humidity_value"),
-                        "power_value": domain_features.get("power_value"),
-                        "energy_value": domain_features.get("energy_value"),
-                        "room": domain_features.get("room"),
-                        "device_category": domain_features.get("device_category"),
-                        "hvac_mode": domain_features.get("hvac_mode"),
-                        "hvac_action": domain_features.get("hvac_action"),
-                        "target_temperature": domain_features.get("target_temperature"),
-                        "current_temperature": domain_features.get("current_temperature"),
-                        "fan_mode": domain_features.get("fan_mode"),
-                        # PHASE 2: Cyclic time encoding
-                        "hour_sin": cyclic_time.get("hour_sin"),
-                        "hour_cos": cyclic_time.get("hour_cos"),
-                        "day_sin": cyclic_time.get("day_sin"),
-                        "day_cos": cyclic_time.get("day_cos"),
-                        # PHASE 2: Rate of change (placeholder - needs previous state)
-                        "state_delta": None,
-                        "state_derivative": None,
-                        "time_since_last_change": None,
-                        # PHASE 2: Occupancy inference
-                        "occupancy_score": occupancy_score,
-                        "occupancy_confidence": occupancy_confidence,
-                        "export_timestamp": export_timestamp,
-                    }
+                    lc_iso = last_changed.isoformat() if last_changed else None
+                    bq_row = _build_state_record(
+                        row=row,
+                        attributes=attributes,
+                        last_changed_iso=lc_iso,
+                        last_updated_iso=last_updated.isoformat() if last_updated else None,
+                        domain=domain,
+                        friendly_name=friendly_name,
+                        unit_of_measurement=unit_of_measurement,
+                        entity_metadata=entity_metadata,
+                        time_features=time_features,
+                        domain_features=domain_features,
+                        cyclic_time=cyclic_time,
+                        occupancy_score=occupancy_score,
+                        occupancy_confidence=occupancy_confidence,
+                        export_timestamp=export_timestamp,
+                    )
 
-                    # Only add labels if non-empty (REPEATED fields can be omitted but not empty)
-                    if entity_metadata["labels"]:
-                        bq_row["labels"] = entity_metadata["labels"]
-                    
                     rows.append(bq_row)
                     
                     # Insert batch when we reach the batch size
@@ -1486,7 +1177,7 @@ class BigQueryExportService:
                         if status_callback:
                             batch_num = (total_records // DEFAULT_BATCH_SIZE) + 1
                             status_callback("uploading", f"Uploading batch {batch_num} ({total_records + len(rows):,} records processed)")
-                        self._insert_batch(rows)
+                        self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
                         total_records += len(rows)
                         rows = []
                 
@@ -1504,23 +1195,26 @@ class BigQueryExportService:
                             if status_callback:
                                 batch_num = (total_records // DEFAULT_BATCH_SIZE) + 1
                                 status_callback("uploading", f"Uploading batch {batch_num} ({total_records + len(rows):,} records)")
-                            self._insert_batch(rows)
+                            self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
                             total_records += len(rows)
                             rows = []
 
                 # Insert remaining rows (both states and events)
                 if rows:
-                    self._insert_batch(rows)
+                    self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
                     total_records += len(rows)
 
-                _LOGGER.info("Export completed with %d total records (%d states + %d events)",
-                           total_records, row_count - filtered_count, len(event_records))
-            return total_records
+                _LOGGER.info("Export completed with %d total records (%d states + %d events + %d statistics)",
+                           total_records + statistics_count, row_count - filtered_count, len(event_records), statistics_count)
+            return total_records + statistics_count
         
+        # Pre-fetch registries on the event loop for thread-safe access
+        registries = prefetch_registries(self.hass)
+
         # Run in executor to avoid blocking
         return await self.hass.async_add_executor_job(_query_and_export)
 
-    def _bulk_export_via_file(self, session, start_timestamp: float, end_timestamp: float, status_callback = None, event_records: list = None, export_timestamp: str = None) -> int:
+    def _bulk_export_via_file(self, session, start_timestamp: float, end_timestamp: float, status_callback = None, event_records: list = None, export_timestamp: str = None, registries: dict = None) -> int:
         """Export large datasets using JSONL file upload to BigQuery with MERGE deduplication.
 
         Args:
@@ -1541,7 +1235,15 @@ class BigQueryExportService:
             export_timestamp = dt_util.utcnow().isoformat()
 
         _LOGGER.info("Starting bulk export via file with MERGE deduplication (%d event records)", len(event_records))
-        
+
+        # Compute partition date range for efficient MERGE (avoids full table scan).
+        # Adding these filters to the ON clause lets BigQuery prune all partitions
+        # outside the export window instead of scanning the entire table every run.
+        _start_dt = datetime.fromtimestamp(start_timestamp, tz=dt_util.UTC)
+        _end_dt = datetime.fromtimestamp(end_timestamp, tz=dt_util.UTC)
+        _partition_start = (_start_dt - timedelta(days=1)).strftime('%Y-%m-%d')
+        _partition_end = (_end_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+
         temp_file_path = None
         try:
             # Create temporary JSONL file in HA data directory instead of tmpfs
@@ -1645,7 +1347,7 @@ class BigQueryExportService:
                     friendly_name = attributes.get('friendly_name', row.entity_id)
 
                     # Get entity metadata (labels and areas)
-                    entity_metadata = get_entity_metadata(self.hass, row.entity_id)
+                    entity_metadata = get_entity_metadata(self.hass, row.entity_id, registries)
 
                     # Compute time-based features for ML
                     time_features = compute_time_features(last_changed, last_updated) if last_changed else {}
@@ -1667,61 +1369,24 @@ class BigQueryExportService:
                     occupancy_confidence = None
 
                     # Create record for JSONL file
-                    # Note: Only include labels field if there are actual labels (BigQuery REPEATED field)
-                    record = {
-                        "entity_id": row.entity_id,
-                        "state": row.state,
-                        "attributes": json.dumps(attributes) if attributes else None,  # Convert to JSON string
-                        "last_changed": last_changed.isoformat() if last_changed else None,
-                        "last_updated": last_updated.isoformat() if last_updated else None,
-                        "context_id": row.context_id,
-                        "context_user_id": row.context_user_id,
-                        "domain": domain,
-                        "friendly_name": friendly_name,
-                        "unit_of_measurement": unit_of_measurement,
-                        "area_id": entity_metadata["area_id"],
-                        "area_name": entity_metadata["area_name"],
-                        # Time features
-                        "hour_of_day": time_features.get("hour_of_day"),
-                        "day_of_week": time_features.get("day_of_week"),
-                        "is_weekend": time_features.get("is_weekend"),
-                        "is_night": time_features.get("is_night"),
-                        "time_of_day": time_features.get("time_of_day"),
-                        "month": time_features.get("month"),
-                        "season": time_features.get("season"),
-                        "state_changed": time_features.get("state_changed"),
-                        # PHASE 1: Domain features
-                        "state_numeric": domain_features.get("state_numeric"),
-                        "temperature_value": domain_features.get("temperature_value"),
-                        "humidity_value": domain_features.get("humidity_value"),
-                        "power_value": domain_features.get("power_value"),
-                        "energy_value": domain_features.get("energy_value"),
-                        "room": domain_features.get("room"),
-                        "device_category": domain_features.get("device_category"),
-                        "hvac_mode": domain_features.get("hvac_mode"),
-                        "hvac_action": domain_features.get("hvac_action"),
-                        "target_temperature": domain_features.get("target_temperature"),
-                        "current_temperature": domain_features.get("current_temperature"),
-                        "fan_mode": domain_features.get("fan_mode"),
-                        # PHASE 2: Cyclic time encoding
-                        "hour_sin": cyclic_time.get("hour_sin"),
-                        "hour_cos": cyclic_time.get("hour_cos"),
-                        "day_sin": cyclic_time.get("day_sin"),
-                        "day_cos": cyclic_time.get("day_cos"),
-                        # PHASE 2: Rate of change (placeholder - needs previous state)
-                        "state_delta": None,
-                        "state_derivative": None,
-                        "time_since_last_change": None,
-                        # PHASE 2: Occupancy inference
-                        "occupancy_score": occupancy_score,
-                        "occupancy_confidence": occupancy_confidence,
-                        "export_timestamp": export_timestamp,
-                    }
+                    lc_iso = last_changed.isoformat() if last_changed else None
+                    record = _build_state_record(
+                        row=row,
+                        attributes=attributes,
+                        last_changed_iso=lc_iso,
+                        last_updated_iso=last_updated.isoformat() if last_updated else None,
+                        domain=domain,
+                        friendly_name=friendly_name,
+                        unit_of_measurement=unit_of_measurement,
+                        entity_metadata=entity_metadata,
+                        time_features=time_features,
+                        domain_features=domain_features,
+                        cyclic_time=cyclic_time,
+                        occupancy_score=occupancy_score,
+                        occupancy_confidence=occupancy_confidence,
+                        export_timestamp=export_timestamp,
+                    )
 
-                    # Only add labels if non-empty (REPEATED fields can be omitted but not empty in some contexts)
-                    if entity_metadata["labels"]:
-                        record["labels"] = entity_metadata["labels"]
-                    
                     # Write as JSONL (one JSON object per line)
                     temp_file.write(json.dumps(record) + '\n')
 
@@ -1773,123 +1438,22 @@ class BigQueryExportService:
                 # MERGE from temp table to main table (deduplication)
                 if status_callback:
                     status_callback("merging", f"Merging {record_count:,} records with deduplication...")
-                
-                # Validate identifiers before using in query to prevent SQL injection
-                validate_bigquery_identifiers(
-                    self._table_ref.project,
-                    self._table_ref.dataset_id,
-                    self._table_ref.table_id
+
+                merge_query = build_merge_query(
+                    target_project=self._table_ref.project,
+                    target_dataset=self._table_ref.dataset_id,
+                    target_table=self._table_ref.table_id,
+                    source_project=temp_table_ref.project,
+                    source_dataset=temp_table_ref.dataset_id,
+                    source_table=temp_table_ref.table_id,
+                    partition_start=_partition_start,
+                    partition_end=_partition_end,
                 )
-                validate_bigquery_identifiers(
-                    temp_table_ref.project,
-                    temp_table_ref.dataset_id,
-                    temp_table_ref.table_id
-                )
-                
-                merge_query = f"""
-                MERGE `{self._table_ref.project}.{self._table_ref.dataset_id}.{self._table_ref.table_id}` AS target
-                USING (
-                  SELECT
-                    record_id, timestamp, record_type,
-                    entity_id, state, attributes, last_changed, last_updated,
-                    context_id, context_user_id, domain, friendly_name,
-                    unit_of_measurement, area_id, area_name, labels,
-                    event_type, event_data, triggered_by,
-                    hour_of_day, day_of_week, is_weekend, is_night, time_of_day,
-                    month, season, state_changed,
-                    state_numeric, temperature_value, humidity_value, power_value, energy_value,
-                    room, device_category,
-                    hvac_mode, hvac_action, target_temperature, current_temperature, fan_mode,
-                    hour_sin, hour_cos, day_sin, day_cos,
-                    state_delta, state_derivative, time_since_last_change,
-                    occupancy_score, occupancy_confidence,
-                    export_timestamp
-                  FROM `{temp_table_ref.project}.{temp_table_ref.dataset_id}.{temp_table_ref.table_id}`
-                  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id, last_changed ORDER BY last_updated DESC) = 1
-                ) AS source
-                ON target.entity_id = source.entity_id
-                   AND target.last_changed = source.last_changed
-                WHEN MATCHED THEN
-                  UPDATE SET
-                    record_type = source.record_type,
-                    event_type = source.event_type,
-                    event_data = source.event_data,
-                    triggered_by = source.triggered_by,
-                    area_id = source.area_id,
-                    area_name = source.area_name,
-                    labels = source.labels,
-                    hour_of_day = source.hour_of_day,
-                    day_of_week = source.day_of_week,
-                    is_weekend = source.is_weekend,
-                    is_night = source.is_night,
-                    time_of_day = source.time_of_day,
-                    month = source.month,
-                    season = source.season,
-                    state_changed = source.state_changed,
-                    state_numeric = source.state_numeric,
-                    temperature_value = source.temperature_value,
-                    humidity_value = source.humidity_value,
-                    power_value = source.power_value,
-                    energy_value = source.energy_value,
-                    room = source.room,
-                    device_category = source.device_category,
-                    hvac_mode = source.hvac_mode,
-                    hvac_action = source.hvac_action,
-                    target_temperature = source.target_temperature,
-                    current_temperature = source.current_temperature,
-                    fan_mode = source.fan_mode,
-                    hour_sin = source.hour_sin,
-                    hour_cos = source.hour_cos,
-                    day_sin = source.day_sin,
-                    day_cos = source.day_cos,
-                    state_delta = source.state_delta,
-                    state_derivative = source.state_derivative,
-                    time_since_last_change = source.time_since_last_change,
-                    occupancy_score = source.occupancy_score,
-                    occupancy_confidence = source.occupancy_confidence
-                WHEN NOT MATCHED THEN
-                  INSERT (
-                    record_id, timestamp, record_type,
-                    entity_id, state, attributes, last_changed, last_updated,
-                    context_id, context_user_id, domain, friendly_name,
-                    unit_of_measurement, area_id, area_name, labels,
-                    event_type, event_data, triggered_by,
-                    hour_of_day, day_of_week, is_weekend, is_night, time_of_day,
-                    month, season, state_changed,
-                    state_numeric, temperature_value, humidity_value, power_value, energy_value,
-                    room, device_category,
-                    hvac_mode, hvac_action, target_temperature, current_temperature, fan_mode,
-                    hour_sin, hour_cos, day_sin, day_cos,
-                    state_delta, state_derivative, time_since_last_change,
-                    occupancy_score, occupancy_confidence,
-                    export_timestamp
-                  )
-                  VALUES (
-                    source.record_id, source.timestamp, source.record_type,
-                    source.entity_id, source.state, source.attributes,
-                    source.last_changed, source.last_updated, source.context_id,
-                    source.context_user_id, source.domain, source.friendly_name,
-                    source.unit_of_measurement, source.area_id, source.area_name,
-                    source.labels,
-                    source.event_type, source.event_data, source.triggered_by,
-                    source.hour_of_day, source.day_of_week, source.is_weekend,
-                    source.is_night, source.time_of_day,
-                    source.month, source.season, source.state_changed,
-                    source.state_numeric, source.temperature_value, source.humidity_value,
-                    source.power_value, source.energy_value,
-                    source.room, source.device_category,
-                    source.hvac_mode, source.hvac_action, source.target_temperature,
-                    source.current_temperature, source.fan_mode,
-                    source.hour_sin, source.hour_cos, source.day_sin, source.day_cos,
-                    source.state_delta, source.state_derivative, source.time_since_last_change,
-                    source.occupancy_score, source.occupancy_confidence,
-                    source.export_timestamp
-                  )
-                """
-                
+
                 # Execute MERGE query
-                merge_job = self._client.query(merge_query)
-                merge_result = merge_job.result()
+                merge_job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                merge_job = self._client.query(merge_query, job_config=merge_job_config)
+                merge_job.result()
                 
                 # Get merge statistics if available
                 if hasattr(merge_job, 'dml_stats') and merge_job.dml_stats:
@@ -1922,7 +1486,7 @@ class BigQueryExportService:
                 except OSError as cleanup_err:
                     _LOGGER.error("Error cleaning up temporary file %s: %s", temp_file_path, cleanup_err)
 
-    def _insert_batch(self, rows: list[dict[str, Any]]) -> None:
+    def _insert_batch(self, rows: list[dict[str, Any]], partition_start_date: str = None, partition_end_date: str = None) -> None:
         """Insert a batch of rows into BigQuery with deduplication."""
         try:
             # Create a temporary table name for this batch
@@ -1947,122 +1511,21 @@ class BigQueryExportService:
                     raise RuntimeError(f"BigQuery temp table insert errors: {errors}")
                 
                 # MERGE from temp table to main table (deduplication)
-                # Validate identifiers before using in query to prevent SQL injection
-                validate_bigquery_identifiers(
-                    self._table_ref.project,
-                    self._table_ref.dataset_id,
-                    self._table_ref.table_id
+                merge_query = build_merge_query(
+                    target_project=self._table_ref.project,
+                    target_dataset=self._table_ref.dataset_id,
+                    target_table=self._table_ref.table_id,
+                    source_project=temp_table_ref.project,
+                    source_dataset=temp_table_ref.dataset_id,
+                    source_table=temp_table_ref.table_id,
+                    partition_start=partition_start_date,
+                    partition_end=partition_end_date,
                 )
-                validate_bigquery_identifiers(
-                    temp_table_ref.project,
-                    temp_table_ref.dataset_id,
-                    temp_table_ref.table_id
-                )
-                
-                merge_query = f"""
-                MERGE `{self._table_ref.project}.{self._table_ref.dataset_id}.{self._table_ref.table_id}` AS target
-                USING (
-                  SELECT
-                    record_id, timestamp, record_type,
-                    entity_id, state, attributes, last_changed, last_updated,
-                    context_id, context_user_id, domain, friendly_name,
-                    unit_of_measurement, area_id, area_name, labels,
-                    event_type, event_data, triggered_by,
-                    hour_of_day, day_of_week, is_weekend, is_night, time_of_day,
-                    month, season, state_changed,
-                    state_numeric, temperature_value, humidity_value, power_value, energy_value,
-                    room, device_category,
-                    hvac_mode, hvac_action, target_temperature, current_temperature, fan_mode,
-                    hour_sin, hour_cos, day_sin, day_cos,
-                    state_delta, state_derivative, time_since_last_change,
-                    occupancy_score, occupancy_confidence,
-                    export_timestamp
-                  FROM `{temp_table_ref.project}.{temp_table_ref.dataset_id}.{temp_table_ref.table_id}`
-                  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id, last_changed ORDER BY last_updated DESC) = 1
-                ) AS source
-                ON target.entity_id = source.entity_id
-                   AND target.last_changed = source.last_changed
-                WHEN MATCHED THEN
-                  UPDATE SET
-                    record_type = source.record_type,
-                    event_type = source.event_type,
-                    event_data = source.event_data,
-                    triggered_by = source.triggered_by,
-                    area_id = source.area_id,
-                    area_name = source.area_name,
-                    labels = source.labels,
-                    hour_of_day = source.hour_of_day,
-                    day_of_week = source.day_of_week,
-                    is_weekend = source.is_weekend,
-                    is_night = source.is_night,
-                    time_of_day = source.time_of_day,
-                    month = source.month,
-                    season = source.season,
-                    state_changed = source.state_changed,
-                    state_numeric = source.state_numeric,
-                    temperature_value = source.temperature_value,
-                    humidity_value = source.humidity_value,
-                    power_value = source.power_value,
-                    energy_value = source.energy_value,
-                    room = source.room,
-                    device_category = source.device_category,
-                    hvac_mode = source.hvac_mode,
-                    hvac_action = source.hvac_action,
-                    target_temperature = source.target_temperature,
-                    current_temperature = source.current_temperature,
-                    fan_mode = source.fan_mode,
-                    hour_sin = source.hour_sin,
-                    hour_cos = source.hour_cos,
-                    day_sin = source.day_sin,
-                    day_cos = source.day_cos,
-                    state_delta = source.state_delta,
-                    state_derivative = source.state_derivative,
-                    time_since_last_change = source.time_since_last_change,
-                    occupancy_score = source.occupancy_score,
-                    occupancy_confidence = source.occupancy_confidence
-                WHEN NOT MATCHED THEN
-                  INSERT (
-                    record_id, timestamp, record_type,
-                    entity_id, state, attributes, last_changed, last_updated,
-                    context_id, context_user_id, domain, friendly_name,
-                    unit_of_measurement, area_id, area_name, labels,
-                    event_type, event_data, triggered_by,
-                    hour_of_day, day_of_week, is_weekend, is_night, time_of_day,
-                    month, season, state_changed,
-                    state_numeric, temperature_value, humidity_value, power_value, energy_value,
-                    room, device_category,
-                    hvac_mode, hvac_action, target_temperature, current_temperature, fan_mode,
-                    hour_sin, hour_cos, day_sin, day_cos,
-                    state_delta, state_derivative, time_since_last_change,
-                    occupancy_score, occupancy_confidence,
-                    export_timestamp
-                  )
-                  VALUES (
-                    source.record_id, source.timestamp, source.record_type,
-                    source.entity_id, source.state, source.attributes,
-                    source.last_changed, source.last_updated, source.context_id,
-                    source.context_user_id, source.domain, source.friendly_name,
-                    source.unit_of_measurement, source.area_id, source.area_name,
-                    source.labels,
-                    source.event_type, source.event_data, source.triggered_by,
-                    source.hour_of_day, source.day_of_week, source.is_weekend,
-                    source.is_night, source.time_of_day,
-                    source.month, source.season, source.state_changed,
-                    source.state_numeric, source.temperature_value, source.humidity_value,
-                    source.power_value, source.energy_value,
-                    source.room, source.device_category,
-                    source.hvac_mode, source.hvac_action, source.target_temperature,
-                    source.current_temperature, source.fan_mode,
-                    source.hour_sin, source.hour_cos, source.day_sin, source.day_cos,
-                    source.state_delta, source.state_derivative, source.time_since_last_change,
-                    source.occupancy_score, source.occupancy_confidence,
-                    source.export_timestamp
-                  )
-                """
-                
+
                 # Execute MERGE query
-                query_job = self._client.query(merge_query)
-                query_job.result()  # Wait for completion
+                merge_job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                query_job = self._client.query(merge_query, job_config=merge_job_config)
+                query_job.result()
                 
                 
             finally:
@@ -2104,34 +1567,32 @@ class BigQueryExportService:
     async def async_check_database_retention(self):
         """Query the recorder database to check data retention."""
         def _query_database():
+            import time
             try:
-                _LOGGER.info("Step 1/4: Getting recorder instance...")
+                _LOGGER.info("DB retention: getting recorder instance...")
                 recorder = get_instance(self.hass)
                 if not recorder:
                     _LOGGER.error("Recorder instance not available")
                     return None
 
-                _LOGGER.info("Step 2/4: Opening database session...")
+                _LOGGER.info("DB retention: opening session, running COUNT(*) on states...")
+                t0 = time.monotonic()
                 # Get database session
                 with recorder.get_session() as session:
-                    # Estimate record count using table stats (fast)
-                    count_query = text("""
-                        SELECT TABLE_ROWS
-                        FROM information_schema.tables
-                        WHERE table_schema = DATABASE()
-                        AND table_name = 'states'
-                    """)
+                    # Get record count (works on both SQLite and MySQL)
+                    count_query = text("SELECT COUNT(*) FROM states")
                     count_result = session.execute(count_query).fetchone()
                     estimated_records = count_result[0] if count_result else 0
 
-                    _LOGGER.info(f"Estimated records in states table: {estimated_records}")
+                    _LOGGER.info("DB retention: COUNT(*) = %s (took %.1fs)", estimated_records, time.monotonic() - t0)
 
                     if estimated_records == 0:
                         _LOGGER.warning("States table appears to be empty")
                         return None
 
-                    # Fast query - get date range
-                    # Note: HA uses last_updated_ts (timestamp) in newer versions
+                    # Get date range via MIN/MAX
+                    _LOGGER.info("DB retention: running MIN/MAX on last_updated_ts...")
+                    t0 = time.monotonic()
                     query = text("""
                         SELECT
                             MIN(last_updated_ts) as oldest_ts,
@@ -2142,7 +1603,7 @@ class BigQueryExportService:
                     """)
 
                     result = session.execute(query).fetchone()
-                    _LOGGER.info(f"Timestamp query result: {result}")
+                    _LOGGER.info("DB retention: MIN/MAX done (took %.1fs), result: %s", time.monotonic() - t0, result)
 
                     if result and result[0] is not None and result[1] is not None:
                         # Convert timestamps to dates
@@ -2154,27 +1615,30 @@ class BigQueryExportService:
                         newest_date = datetime.fromtimestamp(newest_ts).date()
                         days_of_data = (newest_date - oldest_date).days
 
-                        _LOGGER.info(f"Converted dates: {oldest_date} to {newest_date} ({days_of_data} days)")
+                        _LOGGER.info("Converted dates: %s to %s (%s days)", oldest_date, newest_date, days_of_data)
 
                         # Return tuple with estimated count
                         return (oldest_date, newest_date, days_of_data, estimated_records)
                     else:
                         _LOGGER.error("Query returned NULL timestamps - trying datetime column")
-                        # Fallback to datetime column
+                        # Fallback to datetime column (works on SQLite and MySQL)
                         fallback_query = text("""
                             SELECT
-                                DATE(MIN(last_updated)) as oldest_date,
-                                DATE(MAX(last_updated)) as newest_date,
-                                DATEDIFF(MAX(last_updated), MIN(last_updated)) as days_of_data
+                                MIN(last_updated) as oldest_date,
+                                MAX(last_updated) as newest_date
                             FROM states
                             WHERE last_updated IS NOT NULL
                             LIMIT 1
                         """)
                         fallback_result = session.execute(fallback_query).fetchone()
-                        _LOGGER.info(f"Fallback query result: {fallback_result}")
+                        _LOGGER.info("Fallback query result: %s", fallback_result)
 
                         if fallback_result and fallback_result[0] is not None:
-                            return (fallback_result[0], fallback_result[1], fallback_result[2], estimated_records)
+                            from datetime import datetime as dt_cls
+                            fb_oldest = fallback_result[0] if isinstance(fallback_result[0], datetime) else dt_cls.fromisoformat(str(fallback_result[0]))
+                            fb_newest = fallback_result[1] if isinstance(fallback_result[1], datetime) else dt_cls.fromisoformat(str(fallback_result[1]))
+                            fb_days = (fb_newest.date() - fb_oldest.date()).days if hasattr(fb_newest, 'date') else 0
+                            return (fb_oldest.date() if hasattr(fb_oldest, 'date') else fb_oldest, fb_newest.date() if hasattr(fb_newest, 'date') else fb_newest, fb_days, estimated_records)
                         else:
                             _LOGGER.error("Both timestamp and datetime queries failed")
                             return None
@@ -2188,8 +1652,10 @@ class BigQueryExportService:
     async def async_check_statistics_retention(self):
         """Query the statistics table to check long-term stats retention."""
         def _query_statistics():
+            import time
             try:
-                _LOGGER.info("Checking statistics table retention...")
+                _LOGGER.info("Statistics retention: running MIN/MAX/COUNT on statistics table...")
+                t0 = time.monotonic()
                 recorder = get_instance(self.hass)
                 if not recorder:
                     _LOGGER.error("Recorder instance not available")
@@ -2207,6 +1673,7 @@ class BigQueryExportService:
                     """)
 
                     result = session.execute(stats_query).fetchone()
+                    _LOGGER.info("Statistics retention: query done in %.1fs", time.monotonic() - t0)
 
                     if result and result[0] is not None:
                         from datetime import datetime
@@ -2218,7 +1685,7 @@ class BigQueryExportService:
                         newest_date = datetime.fromtimestamp(newest_ts).date()
                         days_of_data = (newest_date - oldest_date).days
 
-                        _LOGGER.info(f"Statistics table: {oldest_date} to {newest_date} ({days_of_data} days, {total_records:,} records)")
+                        _LOGGER.info("Statistics table: %s to %s (%s days, %s records)", oldest_date, newest_date, days_of_data, total_records)
 
                         return (oldest_date, newest_date, days_of_data, total_records)
                     else:
@@ -2249,7 +1716,7 @@ class BigQueryExportService:
         """
         def _export():
             try:
-                _LOGGER.info(f"Exporting statistics from {start_time} to {end_time}")
+                _LOGGER.info("Exporting statistics from %s to %s", start_time, end_time)
 
                 recorder = get_instance(self.hass)
                 if not recorder:
@@ -2285,7 +1752,7 @@ class BigQueryExportService:
                     start_ts = start_time.timestamp()
                     end_ts = end_time.timestamp()
 
-                    _LOGGER.info(f"Querying statistics table (start_ts: {start_ts} to {end_ts})...")
+                    _LOGGER.info("Querying statistics table (start_ts: %s to %s)...", start_ts, end_ts)
                     results = session.execute(
                         query,
                         {"start_ts": start_ts, "end_ts": end_ts}
@@ -2295,7 +1762,7 @@ class BigQueryExportService:
                         _LOGGER.info("No statistics found in time range")
                         return 0
 
-                    _LOGGER.info(f"Found {len(results)} statistics records to export")
+                    _LOGGER.info("Found %s statistics records to export", len(results))
 
                     # Transform to BigQuery rows
                     rows = []
@@ -2345,7 +1812,7 @@ class BigQueryExportService:
                 # Must use load_table_from_json for historical data
                 table_id = f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
 
-                _LOGGER.info(f"Uploading {len(rows)} records to BigQuery table: {table_id}")
+                _LOGGER.info("Uploading %s records to BigQuery table: %s", len(rows), table_id)
                 _LOGGER.info("Using batch load (required for historical data >10 years old)")
 
                 # Use load_table_from_json for batch loading
@@ -2363,7 +1830,7 @@ class BigQueryExportService:
                         job_config=job_config
                     )
 
-                    _LOGGER.info(f"Load job started: {load_job.job_id}")
+                    _LOGGER.info("Load job started: %s", load_job.job_id)
                     _LOGGER.info("Waiting for load job to complete...")
 
                     # Wait for job to complete
@@ -2371,15 +1838,15 @@ class BigQueryExportService:
 
                     # Check for errors
                     if load_job.errors:
-                        _LOGGER.error(f"Load job errors: {load_job.errors}")
+                        _LOGGER.error("Load job errors: %s", load_job.errors)
                         return 0
 
-                    _LOGGER.info(f"✅ Load job complete: {load_job.output_rows} rows inserted")
-                    _LOGGER.info(f"Export complete: {load_job.output_rows}/{len(rows)} statistics records inserted")
+                    _LOGGER.info("Load job complete: %s rows inserted", load_job.output_rows)
+                    _LOGGER.info("Export complete: %s/%s statistics records inserted", load_job.output_rows, len(rows))
                     return load_job.output_rows
 
                 except Exception as load_err:
-                    _LOGGER.error(f"Error during batch load: {load_err}", exc_info=True)
+                    _LOGGER.error("Error during batch load: %s", load_err, exc_info=True)
                     return 0
 
             except Exception as err:
@@ -2420,11 +1887,11 @@ class BigQueryExportService:
         if end_year is None:
             end_year = datetime.now().year
 
-        _LOGGER.info(f"Starting statistics backfill: {start_year}-{end_year}")
+        _LOGGER.info("Starting statistics backfill: %s-%s", start_year, end_year)
         if dry_run:
             _LOGGER.info("DRY RUN MODE - No data will be uploaded to BigQuery")
         if checkpoint_year:
-            _LOGGER.info(f"Resuming from checkpoint: {checkpoint_year}")
+            _LOGGER.info("Resuming from checkpoint: %s", checkpoint_year)
 
         results = {
             "total_records": 0,
@@ -2441,7 +1908,7 @@ class BigQueryExportService:
             for year in range(start_year, end_year + 1):
                 # Skip years before checkpoint
                 if checkpoint_year and year < checkpoint_year:
-                    _LOGGER.info(f"⏩ Skipping {year} (before checkpoint)")
+                    _LOGGER.info("Skipping %s (before checkpoint)", year)
                     continue
 
                 # Define year boundaries
@@ -2452,7 +1919,7 @@ class BigQueryExportService:
                 batch_id = f"backfill_{year}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
                 _LOGGER.info("=" * 60)
-                _LOGGER.info(f"📅 Year {year} - Batch ID: {batch_id}")
+                _LOGGER.info("Year %s - Batch ID: %s", year, batch_id)
                 _LOGGER.info("=" * 60)
 
                 if dry_run:
@@ -2483,11 +1950,11 @@ class BigQueryExportService:
 
                                 return result[0] if result else 0
                         except Exception as err:
-                            _LOGGER.error(f"Error counting records for {year}: {err}")
+                            _LOGGER.error("Error counting records for %s: %s", year, err)
                             return 0
 
                     record_count = await self.hass.async_add_executor_job(_count_records)
-                    _LOGGER.info(f"🔍 DRY RUN: Would export {record_count:,} records for {year}")
+                    _LOGGER.info("DRY RUN: Would export %s records for %s", record_count, year)
                     results["total_records"] += record_count
                     results["years_completed"].append(year)
 
@@ -2504,14 +1971,14 @@ class BigQueryExportService:
                             results["total_records"] += records_exported
                             results["years_completed"].append(year)
                             results["last_completed_year"] = year
-                            _LOGGER.info(f"✅ Year {year} complete: {records_exported:,} records exported")
+                            _LOGGER.info("Year %s complete: %s records exported", year, records_exported)
                         else:
-                            _LOGGER.warning(f"⚠️ Year {year} exported 0 records (may be empty or error)")
+                            _LOGGER.warning("Year %s exported 0 records (may be empty or error)", year)
                             results["years_completed"].append(year)
                             results["last_completed_year"] = year
 
                     except Exception as err:
-                        _LOGGER.error(f"❌ Year {year} failed: {err}", exc_info=True)
+                        _LOGGER.error("Year %s failed: %s", year, err, exc_info=True)
                         results["years_failed"].append(year)
                         # Don't stop - continue with next year
                         continue
@@ -2521,29 +1988,29 @@ class BigQueryExportService:
 
             # Summary
             _LOGGER.info("=" * 60)
-            _LOGGER.info("📊 BACKFILL SUMMARY")
+            _LOGGER.info("BACKFILL SUMMARY")
             _LOGGER.info("=" * 60)
-            _LOGGER.info(f"Total Records: {results['total_records']:,}")
-            _LOGGER.info(f"Years Completed: {len(results['years_completed'])}/{end_year - start_year + 1}")
-            _LOGGER.info(f"Years Failed: {len(results['years_failed'])}")
-            _LOGGER.info(f"Duration: {results['duration_seconds']} seconds ({results['duration_seconds'] / 60:.1f} minutes)")
+            _LOGGER.info("Total Records: %s", results['total_records'])
+            _LOGGER.info("Years Completed: %s/%s", len(results['years_completed']), end_year - start_year + 1)
+            _LOGGER.info("Years Failed: %s", len(results['years_failed']))
+            _LOGGER.info("Duration: %s seconds (%.1f minutes)", results['duration_seconds'], results['duration_seconds'] / 60)
 
             if results["years_failed"]:
-                _LOGGER.warning(f"Failed years: {results['years_failed']}")
-                _LOGGER.warning(f"To retry failed years, run with: checkpoint_year={results['years_failed'][0]}")
+                _LOGGER.warning("Failed years: %s", results['years_failed'])
+                _LOGGER.warning("To retry failed years, run with: checkpoint_year=%s", results['years_failed'][0])
 
             if results["last_completed_year"]:
-                _LOGGER.info(f"Last completed year: {results['last_completed_year']}")
+                _LOGGER.info("Last completed year: %s", results['last_completed_year'])
 
             if dry_run:
-                _LOGGER.info("🔍 DRY RUN COMPLETE - No data was uploaded")
+                _LOGGER.info("DRY RUN COMPLETE - No data was uploaded")
             else:
-                _LOGGER.info("✅ BACKFILL COMPLETE")
+                _LOGGER.info("BACKFILL COMPLETE")
 
             return results
 
         except Exception as err:
-            _LOGGER.error(f"Backfill failed: {err}", exc_info=True)
+            _LOGGER.error("Backfill failed: %s", err, exc_info=True)
             results["duration_seconds"] = int(time.time() - start_time)
             results["error"] = str(err)
             return results
@@ -2566,28 +2033,28 @@ class BigQueryExportService:
                     return None
 
                 with recorder.get_session() as session:
-                    # Fast query without COUNT(*)
+                    # Use timestamp columns (works on SQLite and MySQL)
                     local_query = text("""
                         SELECT
-                            DATE(MIN(last_updated)) as oldest_date,
-                            DATE(MAX(last_updated)) as newest_date,
-                            DATEDIFF(MAX(last_updated), MIN(last_updated)) as days_of_data
+                            MIN(last_updated_ts) as oldest_ts,
+                            MAX(last_updated_ts) as newest_ts
                         FROM states
+                        WHERE last_updated_ts IS NOT NULL
                     """)
-                    local_result = session.execute(local_query).fetchone()
+                    ts_result = session.execute(local_query).fetchone()
 
-                    # Estimate record count (fast)
-                    count_query = text("""
-                        SELECT TABLE_ROWS
-                        FROM information_schema.tables
-                        WHERE table_schema = DATABASE()
-                        AND table_name = 'states'
-                    """)
+                    # Get record count (works on both SQLite and MySQL)
+                    count_query = text("SELECT COUNT(*) FROM states")
                     count_result = session.execute(count_query).fetchone()
                     local_records = count_result[0] if count_result else 0
 
-                    # Add count to result tuple
-                    local_result = (local_result[0], local_result[1], local_result[2], local_records)
+                    if ts_result and ts_result[0] is not None:
+                        oldest_date = datetime.fromtimestamp(ts_result[0]).date()
+                        newest_date = datetime.fromtimestamp(ts_result[1]).date()
+                        days_of_data = (newest_date - oldest_date).days
+                        local_result = (oldest_date, newest_date, days_of_data, local_records)
+                    else:
+                        local_result = None
 
                 # Query BigQuery
                 bq_query = f"""
@@ -2596,11 +2063,12 @@ class BigQueryExportService:
                         DATE(MAX(last_changed)) as newest_date,
                         DATE_DIFF(DATE(MAX(last_changed)), DATE(MIN(last_changed)), DAY) as days_of_data,
                         COUNT(*) as total_records
-                    FROM `{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.{self.config.get(CONF_TABLE_ID, DEFAULT_TABLE_ID)}`
-                    WHERE record_type = 'state'
+                    FROM {self._fq_table}
+                    WHERE record_type = 'state' OR record_type IS NULL
                 """
 
-                query_job = self._client.query(bq_query)
+                job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                query_job = self._client.query(bq_query, job_config=job_config)
                 bq_result = list(query_job.result())[0]
 
                 if not local_result or not bq_result:
@@ -2662,10 +2130,11 @@ class BigQueryExportService:
                     SELECT
                         DATE(MIN(last_changed)) as oldest_date,
                         DATE(MAX(last_changed)) as newest_date
-                    FROM `{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.{self.config.get(CONF_TABLE_ID, DEFAULT_TABLE_ID)}`
-                    WHERE record_type = 'state'
+                    FROM {self._fq_table}
+                    WHERE record_type = 'state' OR record_type IS NULL
                 """
-                query_job = self._client.query(bq_query)
+                job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                query_job = self._client.query(bq_query, job_config=job_config)
                 bq_result = list(query_job.result())[0]
                 bq_oldest = bq_result['oldest_date']
                 bq_newest = bq_result['newest_date']
