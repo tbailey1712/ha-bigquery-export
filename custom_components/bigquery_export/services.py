@@ -44,7 +44,7 @@ from .const import (
     EVENT_TYPE_STATE_CHANGED,
     EVENT_TYPE_CALL_SERVICE,
 )
-from .bigquery_ops import build_merge_query
+from .bigquery_ops import build_merge_query, partition_dates_for
 from .features import (
     safe_float,
     extract_room_from_entity,
@@ -90,7 +90,8 @@ def _build_state_record(
     record_type, and timestamp populated for state records.
     """
     lc_ts = last_changed_iso or last_updated_iso
-    record_id = f"state_{row.entity_id}_{int(row.last_changed_ts)}" if row.last_changed_ts else f"state_{row.entity_id}_{int(row.last_updated_ts or 0)}"
+    # Identity is last_updated: attribute-only updates share last_changed.
+    record_id = f"state_{row.entity_id}_{(row.last_updated_ts or 0):.6f}"
 
     record = {
         "record_id": record_id,
@@ -977,11 +978,6 @@ class BigQueryExportService:
                 # Convert our datetime range to Unix timestamps
                 start_timestamp = start_time.timestamp()
                 end_timestamp = end_time.timestamp()
-
-                # Pre-compute partition date range for MERGE partition pruning.
-                # 1-day buffer on each side handles timezone edge cases near midnight.
-                _batch_partition_start = (start_time - timedelta(days=1)).strftime('%Y-%m-%d')
-                _batch_partition_end = (end_time + timedelta(days=1)).strftime('%Y-%m-%d')
                 
                 # Check how many records we have in this time range
                 test_query = text("SELECT COUNT(*) as count FROM states WHERE last_updated_ts >= :start_ts AND last_updated_ts < :end_ts")
@@ -1177,7 +1173,7 @@ class BigQueryExportService:
                         if status_callback:
                             batch_num = (total_records // DEFAULT_BATCH_SIZE) + 1
                             status_callback("uploading", f"Uploading batch {batch_num} ({total_records + len(rows):,} records processed)")
-                        self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
+                        self._insert_batch(rows)
                         total_records += len(rows)
                         rows = []
                 
@@ -1195,13 +1191,13 @@ class BigQueryExportService:
                             if status_callback:
                                 batch_num = (total_records // DEFAULT_BATCH_SIZE) + 1
                                 status_callback("uploading", f"Uploading batch {batch_num} ({total_records + len(rows):,} records)")
-                            self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
+                            self._insert_batch(rows)
                             total_records += len(rows)
                             rows = []
 
                 # Insert remaining rows (both states and events)
                 if rows:
-                    self._insert_batch(rows, _batch_partition_start, _batch_partition_end)
+                    self._insert_batch(rows)
                     total_records += len(rows)
 
                 _LOGGER.info("Export completed with %d total records (%d states + %d events + %d statistics)",
@@ -1236,13 +1232,8 @@ class BigQueryExportService:
 
         _LOGGER.info("Starting bulk export via file with MERGE deduplication (%d event records)", len(event_records))
 
-        # Compute partition date range for efficient MERGE (avoids full table scan).
-        # Adding these filters to the ON clause lets BigQuery prune all partitions
-        # outside the export window instead of scanning the entire table every run.
-        _start_dt = datetime.fromtimestamp(start_timestamp, tz=dt_util.UTC)
-        _end_dt = datetime.fromtimestamp(end_timestamp, tz=dt_util.UTC)
-        _partition_start = (_start_dt - timedelta(days=1)).strftime('%Y-%m-%d')
-        _partition_end = (_end_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+        # last_changed dates of the staged rows, for MERGE partition pruning
+        partition_dates: set[str] = set()
 
         temp_file_path = None
         try:
@@ -1389,6 +1380,7 @@ class BigQueryExportService:
 
                     # Write as JSONL (one JSON object per line)
                     temp_file.write(json.dumps(record) + '\n')
+                    partition_dates.update(partition_dates_for([record]))
 
                 _LOGGER.info("Entity filtering: %d rows processed, %d filtered out, %d written to file", record_count + filtered_count, filtered_count, record_count)
 
@@ -1398,6 +1390,7 @@ class BigQueryExportService:
                     for event_record in event_records:
                         temp_file.write(json.dumps(event_record) + '\n')
                         record_count += 1
+                    partition_dates.update(partition_dates_for(event_records))
             
             # Create temporary table name for bulk import
             temp_table_id = f"temp_bulk_export_{int(dt_util.utcnow().timestamp())}"
@@ -1446,8 +1439,7 @@ class BigQueryExportService:
                     source_project=temp_table_ref.project,
                     source_dataset=temp_table_ref.dataset_id,
                     source_table=temp_table_ref.table_id,
-                    partition_start=_partition_start,
-                    partition_end=_partition_end,
+                    partition_dates=sorted(partition_dates),
                 )
 
                 # Execute MERGE query
@@ -1486,7 +1478,7 @@ class BigQueryExportService:
                 except OSError as cleanup_err:
                     _LOGGER.error("Error cleaning up temporary file %s: %s", temp_file_path, cleanup_err)
 
-    def _insert_batch(self, rows: list[dict[str, Any]], partition_start_date: str = None, partition_end_date: str = None) -> None:
+    def _insert_batch(self, rows: list[dict[str, Any]]) -> None:
         """Insert a batch of rows into BigQuery with deduplication."""
         try:
             # Create a temporary table name for this batch
@@ -1518,8 +1510,7 @@ class BigQueryExportService:
                     source_project=temp_table_ref.project,
                     source_dataset=temp_table_ref.dataset_id,
                     source_table=temp_table_ref.table_id,
-                    partition_start=partition_start_date,
-                    partition_end=partition_end_date,
+                    partition_dates=partition_dates_for(rows),
                 )
 
                 # Execute MERGE query

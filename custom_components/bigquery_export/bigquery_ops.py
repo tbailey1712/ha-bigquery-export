@@ -6,13 +6,16 @@ across batch insert and bulk export paths.
 from __future__ import annotations
 
 import logging
+import re
 
 from .utils import validate_bigquery_identifiers
 
 _LOGGER = logging.getLogger(__name__)
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 # All columns in the unified timeline schema that participate in MERGE.
-# Order matters: these are used in SELECT, INSERT, and UPDATE clauses.
+# Order matters: these are used in the SELECT and INSERT clauses.
 MERGE_COLUMNS = [
     "record_id", "timestamp", "record_type",
     "entity_id", "state", "attributes", "last_changed", "last_updated",
@@ -32,9 +35,15 @@ MERGE_COLUMNS = [
     "export_timestamp",
 ]
 
-# Columns that get updated on MATCHED (excludes the ON-clause keys and export_timestamp)
-_UPDATE_SKIP = {"entity_id", "last_changed", "export_timestamp"}
-UPDATE_COLUMNS = [c for c in MERGE_COLUMNS if c not in _UPDATE_SKIP]
+
+def partition_dates_for(rows) -> list[str]:
+    """Return the sorted distinct YYYY-MM-DD dates of last_changed in staged rows.
+
+    sensor_data is partitioned on DATE(last_changed). A row's last_changed is
+    immutable, so any existing target row matching a staged row lives in one
+    of these partitions. last_changed values are UTC ISO strings.
+    """
+    return sorted({r["last_changed"][:10] for r in rows if r.get("last_changed")})
 
 
 def build_merge_query(
@@ -44,16 +53,19 @@ def build_merge_query(
     source_project: str,
     source_dataset: str,
     source_table: str,
-    partition_start: str | None = None,
-    partition_end: str | None = None,
+    partition_dates: list[str] | None = None,
 ) -> str:
-    """Build a MERGE query from a temp table into the main table.
+    """Build an insert-only MERGE query from a temp table into the main table.
+
+    A state row is identified by (entity_id, last_updated, record_type): HA
+    writes one states row per last_updated, and attribute-only updates keep
+    the old last_changed. Rows are immutable, so matched rows are skipped.
 
     Args:
         target_*: Fully-qualified parts for the destination table.
         source_*: Fully-qualified parts for the temp/staging table.
-        partition_start: Optional YYYY-MM-DD for partition pruning (lower bound).
-        partition_end: Optional YYYY-MM-DD for partition pruning (upper bound).
+        partition_dates: Optional YYYY-MM-DD last_changed dates of the staged
+            rows (see partition_dates_for), used for partition pruning.
 
     Returns:
         SQL MERGE statement string.
@@ -67,16 +79,15 @@ def build_merge_query(
 
     col_list = ",\n                    ".join(MERGE_COLUMNS)
 
-    # Build partition filter for the ON clause
+    # Partition filter for the ON clause. BigQuery only prunes on constants,
+    # so the staged dates are inlined as literals.
     partition_filter = ""
-    if partition_start:
-        partition_filter += f"\n                   AND DATE(target.last_changed) >= '{partition_start}'"
-    if partition_end:
-        partition_filter += f"\n                   AND DATE(target.last_changed) <= '{partition_end}'"
-
-    update_set = ",\n                    ".join(
-        f"{c} = source.{c}" for c in UPDATE_COLUMNS
-    )
+    if partition_dates:
+        for d in partition_dates:
+            if not _DATE_RE.match(d):
+                raise ValueError(f"Invalid partition date: {d!r}")
+        date_list = ", ".join(f"'{d}'" for d in partition_dates)
+        partition_filter = f"\n                   AND DATE(target.last_changed) IN ({date_list})"
 
     insert_cols = ",\n                    ".join(MERGE_COLUMNS)
     insert_vals = ",\n                    ".join(f"source.{c}" for c in MERGE_COLUMNS)
@@ -87,13 +98,13 @@ def build_merge_query(
                   SELECT
                     {col_list}
                   FROM {source_fq}
-                  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id, last_changed ORDER BY last_updated DESC) = 1
+                  QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY entity_id, last_updated, record_type ORDER BY export_timestamp DESC
+                  ) = 1
                 ) AS source
                 ON target.entity_id = source.entity_id
-                   AND target.last_changed = source.last_changed{partition_filter}
-                WHEN MATCHED THEN
-                  UPDATE SET
-                    {update_set}
+                   AND target.last_updated = source.last_updated
+                   AND IFNULL(target.record_type, 'state') = IFNULL(source.record_type, 'state'){partition_filter}
                 WHEN NOT MATCHED THEN
                   INSERT (
                     {insert_cols}
