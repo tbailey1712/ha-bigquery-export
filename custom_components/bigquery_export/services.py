@@ -1863,7 +1863,7 @@ class BigQueryExportService:
             f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
         )
         staging_ref = bigquery.TableReference(
-            target.reference.dataset_ref,
+            bigquery.DatasetReference(target.project, target.dataset_id),
             f"temp_statistics_{int(dt_util.utcnow().timestamp() * 1000)}",
         )
 
