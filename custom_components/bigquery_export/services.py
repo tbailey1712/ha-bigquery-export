@@ -20,6 +20,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     BIGQUERY_SCHEMA,
+    INCREMENTAL_MAX_WINDOW,
     CONF_ALLOWED_ENTITIES,
     CONF_DATASET_ID,
     CONF_DENIED_ATTRIBUTES,
@@ -612,8 +613,10 @@ class BigQueryExportService:
                 total_records_exported += chunk_records
                 _LOGGER.info("Chunk %d/%d completed: %s records", chunk_count, total_chunks, chunk_records)
                 
-                # Update last export time after successful chunk
-                await self._update_config_entry(current_end.isoformat())
+                # Chunks run newest-first, so only the first chunk can advance the
+                # watermark; older chunks must not move it backwards.
+                if self._is_after_watermark(current_end):
+                    await self._update_config_entry(current_end.isoformat())
                 
                 # Move to next chunk (going backwards in time)
                 current_end = current_start
@@ -695,12 +698,17 @@ class BigQueryExportService:
 
             _LOGGER.info("Incremental export range: %s to %s", start_time, end_time)
 
-            records_exported = await self._export_data_range(start_time, end_time)
-
-            # Only update last export time if export was successful
-            if records_exported >= 0:  # Even 0 records is a successful export
-                # Update the config entry with new last export time
-                await self._update_config_entry(end_time.isoformat())
+            # Export oldest-first in windows of at most INCREMENTAL_MAX_WINDOW,
+            # advancing the watermark after each, so a long gap (HA downtime,
+            # disabled automation) neither loads weeks of states at once nor
+            # leaves a hole behind the watermark if a later window fails.
+            records_exported = 0
+            window_start = start_time
+            while window_start < end_time:
+                window_end = min(window_start + INCREMENTAL_MAX_WINDOW, end_time)
+                records_exported += await self._export_data_range(window_start, window_end)
+                await self._update_config_entry(window_end.isoformat())
+                window_start = window_end
 
             _LOGGER.info("Incremental export completed: %d records exported", records_exported)
             return True
@@ -708,6 +716,16 @@ class BigQueryExportService:
         except Exception as err:
             _LOGGER.error("Error during incremental export: %s", err)
             return False
+
+    def _is_after_watermark(self, ts: datetime) -> bool:
+        """Return True if ts is later than the stored last export time."""
+        last_export_time = self.config.get(CONF_LAST_EXPORT_TIME)
+        if not last_export_time:
+            return True
+        try:
+            return ts > datetime.fromisoformat(last_export_time)
+        except (ValueError, TypeError):
+            return True
 
     async def _update_config_entry(self, last_export_time: str) -> None:
         """Update the config entry with new last export time.
@@ -1245,8 +1263,16 @@ class BigQueryExportService:
                 # Set restrictive permissions (owner read/write only)
                 os.chmod(temp_file_path, 0o600)
                 
-                # Query data using same query as batch processing
-                query = text("""
+                # On MariaDB/MySQL the optimizer drives this join from states_meta
+                # (one index range per entity) and materializes the whole result,
+                # attributes included, in a temp table to sort it. Scanning the
+                # last_updated_ts index reads rows in insert order with no sort.
+                index_hint = (
+                    "FORCE INDEX (ix_states_last_updated_ts)"
+                    if session.get_bind().dialect.name in ("mysql", "mariadb")
+                    else ""
+                )
+                query = text(f"""
                     SELECT 
                         s.state,
                         s.last_updated_ts,
@@ -1257,7 +1283,7 @@ class BigQueryExportService:
                         s.metadata_id,
                         m.entity_id,
                         sa.shared_attrs as attributes
-                    FROM states s
+                    FROM states s {index_hint}
                     JOIN states_meta m ON s.metadata_id = m.metadata_id
                     LEFT JOIN state_attributes sa ON s.attributes_id = sa.attributes_id
                     WHERE s.last_updated_ts >= :start_ts 
@@ -1265,7 +1291,12 @@ class BigQueryExportService:
                     ORDER BY s.last_updated_ts
                 """)
                 
-                result = session.execute(query, {"start_ts": start_timestamp, "end_ts": end_timestamp})
+                # Stream rows (server-side cursor): a 7-day chunk is ~3M rows with
+                # attributes, too large to buffer in HA's memory before writing.
+                result = session.execute(
+                    query.execution_options(stream_results=True),
+                    {"start_ts": start_timestamp, "end_ts": end_timestamp},
+                )
                 
                 # Write records to JSONL file
                 record_count = 0

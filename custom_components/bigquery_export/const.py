@@ -1,4 +1,5 @@
 """Constants for BigQuery Export integration."""
+from datetime import timedelta
 
 DOMAIN = "bigquery_export"
 
@@ -35,6 +36,7 @@ DEFAULT_EXPORT_SCHEDULE = "weekly"
 DEFAULT_BATCH_SIZE = 1000
 DEFAULT_TABLE_ID = "sensor_data"
 DEFAULT_MAX_BYTES_BILLED = 10 * 1024 ** 3  # 10 GB hard cap per query job
+INCREMENTAL_MAX_WINDOW = timedelta(days=1)  # Longest window one incremental run loads at once
 DEFAULT_EXPORT_EVENTS = True
 
 # Event types to export
