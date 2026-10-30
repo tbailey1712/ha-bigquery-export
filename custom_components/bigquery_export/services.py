@@ -20,6 +20,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     BIGQUERY_SCHEMA,
+    STATISTICS_LOOKBACK,
+    STATISTICS_MAX_WINDOW,
     INCREMENTAL_MAX_WINDOW,
     CONF_ALLOWED_ENTITIES,
     CONF_DATASET_ID,
@@ -45,7 +47,11 @@ from .const import (
     EVENT_TYPE_STATE_CHANGED,
     EVENT_TYPE_CALL_SERVICE,
 )
-from .bigquery_ops import build_merge_query, partition_dates_for
+from .bigquery_ops import (
+    build_merge_query,
+    build_statistics_merge_query,
+    partition_dates_for,
+)
 from .features import (
     safe_float,
     extract_room_from_entity,
@@ -67,6 +73,67 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _floor_hour(ts: datetime) -> datetime:
+    """Truncate a datetime to the start of its hour."""
+    return ts.replace(minute=0, second=0, microsecond=0)
+
+
+def statistics_window(start_time: datetime, end_time: datetime) -> tuple[datetime, datetime]:
+    """Return the statistics start_ts window to export alongside a states window.
+
+    HA writes the hourly row for hour H (start_ts = H) at about H+1:00, so the
+    states window [last run, now) never contains a freshly written row's
+    start_ts. Export complete hours up to floor_hour(end_time) instead, reaching
+    back at least STATISTICS_LOOKBACK. Both ends are hour-aligned, so
+    consecutive windows (incremental runs, backfill chunks) leave no gaps;
+    overlaps are harmless because statistics are MERGEd.
+    """
+    stats_end = _floor_hour(end_time)
+    stats_start = _floor_hour(min(start_time, stats_end - STATISTICS_LOOKBACK))
+    return stats_start, stats_end
+
+
+def _build_statistics_row(row, export_timestamp: str, export_batch_id: str) -> dict[str, Any]:
+    """Build a statistics_data row from a recorder statistics row.
+
+    Recorder *_ts columns are UTC epoch seconds and are written as UTC.
+    Only the hourly statistics table is read, hence the fixed period.
+    """
+    entity_id = row.statistic_id if row.statistic_id and "." in row.statistic_id else None
+    domain = entity_id.split(".", 1)[0] if entity_id else None
+
+    def _utc_iso(ts):
+        return datetime.fromtimestamp(ts, tz=dt_util.UTC).isoformat() if ts is not None else None
+
+    def _float(value):
+        return float(value) if value is not None else None
+
+    return {
+        "record_id": f"{row.statistic_id}_{int(row.start_ts)}",
+        "statistic_id": row.statistic_id,
+        "entity_id": entity_id,
+        "start_ts": _utc_iso(row.start_ts),
+        "created_ts": _utc_iso(row.created_ts),
+        "last_reset_ts": _utc_iso(row.last_reset_ts),
+        "mean": _float(row.mean),
+        "min": _float(row.min),
+        "max": _float(row.max),
+        "sum": _float(row.sum),
+        "state": _float(row.state),
+        "source": row.source,
+        "unit_of_measurement": row.unit_of_measurement,
+        "has_mean": bool(row.has_mean),
+        "has_sum": bool(row.has_sum),
+        "domain": domain,
+        "friendly_name": row.friendly_name,
+        "is_hourly": True,
+        "is_daily": False,
+        "period_seconds": 3600,
+        "export_timestamp": export_timestamp,
+        "export_batch_id": export_batch_id,
+    }
 
 
 def _entity_export_filter(filtering_mode: str, patterns: list[str]):
@@ -973,8 +1040,15 @@ class BigQueryExportService:
         try:
             if status_callback:
                 status_callback("exporting", "Exporting statistics...")
-            statistics_count = await self.async_export_statistics(start_time, end_time)
-            _LOGGER.info("Exported %d statistics records for time range", statistics_count)
+            stats_start, stats_end = statistics_window(start_time, end_time)
+            statistics_count = await self.async_export_statistics(stats_start, stats_end)
+            _LOGGER.info("Exported %d statistics records for %s to %s", statistics_count, stats_start, stats_end)
+            if statistics_count == 0:
+                # The window always spans STATISTICS_LOOKBACK complete hours,
+                # which HA has compiled; zero rows means something is wrong.
+                raise RuntimeError(
+                    f"No statistics found for {stats_start} to {stats_end}"
+                )
 
             # Update statistics export sensor
             await self._update_statistics_export_sensor(
@@ -1716,156 +1790,120 @@ class BigQueryExportService:
         end_time: datetime,
         batch_size: int = 5000
     ) -> int:
-        """Export statistics data to BigQuery.
+        """Export hourly statistics with start_ts in [start_time, end_time) to BigQuery.
+
+        Loads at most STATISTICS_MAX_WINDOW at a time into a staging table and
+        MERGEs it into statistics_data, so re-exporting a range is idempotent.
+        Raises on failure.
 
         Args:
             start_time: Start of export window
             end_time: End of export window
-            batch_size: Records per batch (default 5000)
+            batch_size: Unused; kept for service-call compatibility
 
         Returns:
             Number of records exported
         """
-        def _export():
-            try:
-                _LOGGER.info("Exporting statistics from %s to %s", start_time, end_time)
+        total = 0
+        window_start = start_time
+        while window_start < end_time:
+            window_end = min(window_start + STATISTICS_MAX_WINDOW, end_time)
+            total += await self.hass.async_add_executor_job(
+                self._export_statistics_window, window_start, window_end
+            )
+            window_start = window_end
+        return total
 
-                recorder = get_instance(self.hass)
-                if not recorder:
-                    _LOGGER.error("Recorder instance not available")
-                    return 0
+    def _export_statistics_window(self, start_time: datetime, end_time: datetime) -> int:
+        """Query one statistics window from the recorder and MERGE it into BigQuery."""
+        _LOGGER.info("Exporting statistics from %s to %s", start_time, end_time)
 
-                with recorder.get_session() as session:
-                    # Query statistics with metadata join
-                    query = text("""
-                        SELECT
-                            s.id,
-                            s.created,
-                            s.start_ts,
-                            s.mean,
-                            s.min,
-                            s.max,
-                            s.sum,
-                            s.state,
-                            s.last_reset_ts,
-                            m.statistic_id,
-                            m.source,
-                            m.unit_of_measurement,
-                            m.has_mean,
-                            m.has_sum,
-                            m.name as friendly_name
-                        FROM statistics s
-                        INNER JOIN statistics_meta m ON s.metadata_id = m.id
-                        WHERE s.start_ts >= :start_ts
-                          AND s.start_ts < :end_ts
-                        ORDER BY s.start_ts
-                    """)
+        recorder = get_instance(self.hass)
+        if not recorder:
+            raise RuntimeError("Recorder instance not available")
 
-                    start_ts = start_time.timestamp()
-                    end_ts = end_time.timestamp()
+        query = text("""
+            SELECT
+                s.created_ts,
+                s.start_ts,
+                s.mean,
+                s.min,
+                s.max,
+                s.sum,
+                s.state,
+                s.last_reset_ts,
+                m.statistic_id,
+                m.source,
+                m.unit_of_measurement,
+                m.has_mean,
+                m.has_sum,
+                m.name as friendly_name
+            FROM statistics s
+            INNER JOIN statistics_meta m ON s.metadata_id = m.id
+            WHERE s.start_ts >= :start_ts
+              AND s.start_ts < :end_ts
+        """)
 
-                    _LOGGER.info("Querying statistics table (start_ts: %s to %s)...", start_ts, end_ts)
-                    results = session.execute(
-                        query,
-                        {"start_ts": start_ts, "end_ts": end_ts}
-                    ).fetchall()
+        export_timestamp = dt_util.utcnow().isoformat()
+        export_batch_id = f"{start_time.strftime('%Y%m%d_%H%M%S')}_{end_time.strftime('%Y%m%d_%H%M%S')}"
 
-                    if not results:
-                        _LOGGER.info("No statistics found in time range")
-                        return 0
+        with recorder.get_session() as session:
+            results = session.execute(
+                query, {"start_ts": start_time.timestamp(), "end_ts": end_time.timestamp()}
+            ).fetchall()
+            rows = [_build_statistics_row(r, export_timestamp, export_batch_id) for r in results]
 
-                    _LOGGER.info("Found %s statistics records to export", len(results))
+        if not rows:
+            _LOGGER.info("No statistics found in time range")
+            return 0
 
-                    # Transform to BigQuery rows
-                    rows = []
-                    for row in results:
-                        # Extract domain from statistic_id
-                        domain = None
-                        entity_id = None
-                        if row.statistic_id and '.' in row.statistic_id:
-                            parts = row.statistic_id.split('.', 1)
-                            domain = parts[0]
-                            entity_id = row.statistic_id
+        _LOGGER.info("Found %s statistics records to export", len(rows))
 
-                        # Determine if hourly or daily based on typical period
-                        # Most HA statistics are hourly (3600 seconds)
-                        is_hourly = True  # Default assumption
-                        is_daily = False
-                        period_seconds = 3600  # Default hourly
+        target = self._client.get_table(
+            f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
+        )
+        staging_ref = bigquery.TableReference(
+            target.reference.dataset_ref,
+            f"temp_statistics_{int(dt_util.utcnow().timestamp() * 1000)}",
+        )
 
-                        bq_row = {
-                            "record_id": f"{row.statistic_id}_{int(row.start_ts)}",
-                            "statistic_id": row.statistic_id,
-                            "entity_id": entity_id,
-                            "start_ts": datetime.fromtimestamp(row.start_ts).isoformat(),
-                            "created_ts": row.created.isoformat() if row.created else None,
-                            "last_reset_ts": datetime.fromtimestamp(row.last_reset_ts).isoformat() if row.last_reset_ts else None,
-                            "mean": float(row.mean) if row.mean is not None else None,
-                            "min": float(row.min) if row.min is not None else None,
-                            "max": float(row.max) if row.max is not None else None,
-                            "sum": float(row.sum) if row.sum is not None else None,
-                            "state": float(row.state) if row.state is not None else None,
-                            "source": row.source,
-                            "unit_of_measurement": row.unit_of_measurement,
-                            "has_mean": bool(row.has_mean) if row.has_mean is not None else False,
-                            "has_sum": bool(row.has_sum) if row.has_sum is not None else False,
-                            "domain": domain,
-                            "friendly_name": row.friendly_name,
-                            "is_hourly": is_hourly,
-                            "is_daily": is_daily,
-                            "period_seconds": period_seconds,
-                            "export_timestamp": datetime.now().isoformat(),
-                            "export_batch_id": f"{start_time.strftime('%Y%m%d_%H%M%S')}_{end_time.strftime('%Y%m%d_%H%M%S')}"
-                        }
-                        rows.append(bq_row)
+        try:
+            load_job = self._client.load_table_from_json(
+                rows,
+                staging_ref,
+                job_config=bigquery.LoadJobConfig(
+                    schema=target.schema,
+                    write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+                ),
+            )
+            load_job.result()
+            if load_job.errors:
+                raise RuntimeError(f"Statistics load job failed: {load_job.errors}")
 
-                # Upload to BigQuery using batch load (not streaming)
-                # Streaming API cannot handle data older than 3650 days (10 years)
-                # Must use load_table_from_json for historical data
-                table_id = f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
+            # Rows written before start_ts was stored as UTC carry Chicago wall
+            # time, up to a day earlier than the true date: widen the lower bound.
+            dates = sorted({r["start_ts"][:10] for r in rows})
+            partition_start = (datetime.fromisoformat(dates[0]) - timedelta(days=1)).strftime("%Y-%m-%d")
+            merge_query = build_statistics_merge_query(
+                target_project=target.project,
+                target_dataset=target.dataset_id,
+                target_table=target.table_id,
+                source_project=staging_ref.project,
+                source_dataset=staging_ref.dataset_id,
+                source_table=staging_ref.table_id,
+                partition_start=partition_start,
+                partition_end=dates[-1],
+            )
+            merge_job = self._client.query(
+                merge_query,
+                job_config=bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED),
+            )
+            merge_job.result()
+        finally:
+            self._client.delete_table(staging_ref, not_found_ok=True)
 
-                _LOGGER.info("Uploading %s records to BigQuery table: %s", len(rows), table_id)
-                _LOGGER.info("Using batch load (required for historical data >10 years old)")
-
-                # Use load_table_from_json for batch loading
-                from google.cloud.bigquery import LoadJobConfig, WriteDisposition
-
-                job_config = LoadJobConfig(
-                    write_disposition=WriteDisposition.WRITE_APPEND,
-                    # Schema will be auto-detected from table
-                )
-
-                try:
-                    load_job = self._client.load_table_from_json(
-                        rows,
-                        table_id,
-                        job_config=job_config
-                    )
-
-                    _LOGGER.info("Load job started: %s", load_job.job_id)
-                    _LOGGER.info("Waiting for load job to complete...")
-
-                    # Wait for job to complete
-                    load_job.result()
-
-                    # Check for errors
-                    if load_job.errors:
-                        _LOGGER.error("Load job errors: %s", load_job.errors)
-                        return 0
-
-                    _LOGGER.info("Load job complete: %s rows inserted", load_job.output_rows)
-                    _LOGGER.info("Export complete: %s/%s statistics records inserted", load_job.output_rows, len(rows))
-                    return load_job.output_rows
-
-                except Exception as load_err:
-                    _LOGGER.error("Error during batch load: %s", load_err, exc_info=True)
-                    return 0
-
-            except Exception as err:
-                _LOGGER.error("Error exporting statistics: %s", err, exc_info=True)
-                return 0
-
-        return await self.hass.async_add_executor_job(_export)
+        _LOGGER.info("Statistics export complete: %s records merged", len(rows))
+        return len(rows)
 
     async def async_backfill_statistics(
         self,

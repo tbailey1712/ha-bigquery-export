@@ -113,3 +113,74 @@ def build_merge_query(
                     {insert_vals}
                   )
                 """
+
+
+# Columns of the statistics_data table, in schema order.
+STATISTICS_COLUMNS = [
+    "record_id", "statistic_id", "entity_id", "start_ts", "created_ts",
+    "last_reset_ts", "mean", "min", "max", "sum", "state", "source",
+    "unit_of_measurement", "has_mean", "has_sum", "domain", "friendly_name",
+    "is_hourly", "is_daily", "period_seconds", "export_timestamp",
+    "export_batch_id",
+]
+
+
+def build_statistics_merge_query(
+    target_project: str,
+    target_dataset: str,
+    target_table: str,
+    source_project: str,
+    source_dataset: str,
+    source_table: str,
+    partition_start: str,
+    partition_end: str,
+) -> str:
+    """Build a MERGE of staged statistics rows into statistics_data.
+
+    Rows are identified by record_id ({statistic_id}_{epoch of start_ts}),
+    which also matches rows written before start_ts was stored as true UTC;
+    a match rewrites the row, which repairs those rows' start_ts in place and
+    picks up values HA recompiled. statistics_data requires a partition
+    filter, so the ON clause carries a literal DATE(start_ts) range.
+
+    Args:
+        target_*: Fully-qualified parts for statistics_data.
+        source_*: Fully-qualified parts for the staging table.
+        partition_start: YYYY-MM-DD lower bound (inclusive).
+        partition_end: YYYY-MM-DD upper bound (inclusive).
+    """
+    validate_bigquery_identifiers(target_project, target_dataset, target_table)
+    validate_bigquery_identifiers(source_project, source_dataset, source_table)
+    for d in (partition_start, partition_end):
+        if not _DATE_RE.match(d):
+            raise ValueError(f"Invalid partition date: {d!r}")
+
+    target_fq = f"`{target_project}.{target_dataset}.{target_table}`"
+    source_fq = f"`{source_project}.{source_dataset}.{source_table}`"
+    col_list = ",\n                    ".join(STATISTICS_COLUMNS)
+    update_set = ",\n                    ".join(
+        f"{c} = source.{c}" for c in STATISTICS_COLUMNS if c != "record_id"
+    )
+    insert_vals = ",\n                    ".join(f"source.{c}" for c in STATISTICS_COLUMNS)
+
+    return f"""
+                MERGE {target_fq} AS target
+                USING (
+                  SELECT
+                    {col_list}
+                  FROM {source_fq}
+                  QUALIFY ROW_NUMBER() OVER (PARTITION BY record_id ORDER BY export_timestamp DESC) = 1
+                ) AS source
+                ON target.record_id = source.record_id
+                   AND DATE(target.start_ts) BETWEEN '{partition_start}' AND '{partition_end}'
+                WHEN MATCHED THEN
+                  UPDATE SET
+                    {update_set}
+                WHEN NOT MATCHED THEN
+                  INSERT (
+                    {col_list}
+                  )
+                  VALUES (
+                    {insert_vals}
+                  )
+                """
