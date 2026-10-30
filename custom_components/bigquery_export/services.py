@@ -69,6 +69,26 @@ from .utils import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _entity_export_filter(filtering_mode: str, patterns: list[str]):
+    """Return a memoized entity_id -> export? decision.
+
+    Matching every row against every glob pattern dominated per-row CPU in
+    bulk exports; a recorder DB has a few thousand entities, so decide once each.
+    In include mode patterns are an allowlist; otherwise they are exclusions.
+    """
+    decisions: dict[str, bool] = {}
+
+    def should_export(entity_id: str) -> bool:
+        decision = decisions.get(entity_id)
+        if decision is None:
+            matched = should_export_entity(entity_id, patterns)
+            decision = matched if filtering_mode == FILTERING_MODE_INCLUDE else not matched
+            decisions[entity_id] = decision
+        return decision
+
+    return should_export
+
+
 def _build_state_record(
     row,
     attributes: dict,
@@ -1085,6 +1105,7 @@ class BigQueryExportService:
                 _LOGGER.info("Filtering mode: %s, Allowed entities count: %d", filtering_mode, len(allowed_entities))
                 if allowed_entities:
                     _LOGGER.info("First 3 patterns: %s", allowed_entities[:3])
+                should_export = _entity_export_filter(filtering_mode, allowed_entities)
                 
                 # Process results in batches
                 rows = []
@@ -1114,23 +1135,7 @@ class BigQueryExportService:
                     # Extract unit from attributes for filtering
                     unit_of_measurement = attributes.get('unit_of_measurement')
                     
-                    # Apply filtering based on mode
-                    should_export = False
-                    if filtering_mode == FILTERING_MODE_INCLUDE:
-                        # Include only mode - use allowlist
-                        should_export = should_export_entity(row.entity_id, allowed_entities)
-                    else:
-                        # Export all mode - start with "export everything", then apply exclusions
-                        should_export = True
-                        
-                        # Apply user-configured exclusions if specified
-                        if allowed_entities:
-                            # In exclude mode, allowed_entities acts as exclusion patterns
-                            # If entity matches any exclusion pattern, don't export it
-                            if should_export_entity(row.entity_id, allowed_entities):
-                                should_export = False
-                    
-                    if not should_export:
+                    if not should_export(row.entity_id):
                         filtered_count += 1
                         continue  # Skip this entity
                     
@@ -1316,6 +1321,7 @@ class BigQueryExportService:
                 _LOGGER.info("Filtering mode: %s, Allowed entities count: %d", filtering_mode, len(allowed_entities))
                 if allowed_entities:
                     _LOGGER.info("First 3 patterns: %s", allowed_entities[:3])
+                should_export = _entity_export_filter(filtering_mode, allowed_entities)
                 
                 for row in result:
                     record_count += 1
@@ -1342,23 +1348,7 @@ class BigQueryExportService:
                     # Extract unit from attributes for filtering
                     unit_of_measurement = attributes.get('unit_of_measurement')
                     
-                    # Apply filtering based on mode
-                    should_export = False
-                    if filtering_mode == FILTERING_MODE_INCLUDE:
-                        # Include only mode - use allowlist
-                        should_export = should_export_entity(row.entity_id, allowed_entities)
-                    else:
-                        # Export all mode - start with "export everything", then apply exclusions
-                        should_export = True
-                        
-                        # Apply user-configured exclusions if specified
-                        if allowed_entities:
-                            # In exclude mode, allowed_entities acts as exclusion patterns
-                            # If entity matches any exclusion pattern, don't export it
-                            if should_export_entity(row.entity_id, allowed_entities):
-                                should_export = False
-                    
-                    if not should_export:
+                    if not should_export(row.entity_id):
                         filtered_count += 1
                         continue  # Skip this entity
                     
