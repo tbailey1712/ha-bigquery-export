@@ -23,10 +23,9 @@ from .const import (
     STATISTICS_LOOKBACK,
     STATISTICS_MAX_WINDOW,
     INCREMENTAL_MAX_WINDOW,
-    CONF_ALLOWED_ENTITIES,
     CONF_DATASET_ID,
-    CONF_DENIED_ATTRIBUTES,
     CONF_FILTERING_MODE,
+    CONF_FILTERS_FILE,
     CONF_LAST_EXPORT_TIME,
     CONF_PROJECT_ID,
     CONF_SERVICE_ACCOUNT_KEY,
@@ -35,7 +34,6 @@ from .const import (
     DEFAULT_MAX_BYTES_BILLED,
     DEFAULT_TABLE_ID,
     DOMAIN,
-    FILTERING_MODE_EXCLUDE,
     FILTERING_MODE_INCLUDE,
     CONF_EXPORT_EVENTS,
     CONF_EVENT_TYPES,
@@ -62,6 +60,12 @@ from .features import (
     infer_occupancy,
     get_entity_metadata,
     prefetch_registries,
+)
+from .filters import (
+    FilterConfig,
+    filters_from_options,
+    load_filters_file,
+    resolve_filters_path,
 )
 from .utils import (
     _resolve_secret,
@@ -397,6 +401,7 @@ class BigQueryExportService:
         self._table_ref: bigquery.TableReference | None = None
         self._last_export_count: int = 0
         self._table_verified: bool = False
+        self._file_filters: FilterConfig | None = None
 
     def _should_export_events(self) -> bool:
         """Check if events export is enabled in configuration."""
@@ -426,6 +431,36 @@ class BigQueryExportService:
         t = self._table_ref.table_id
         validate_bigquery_identifiers(p, d, t)
         return f"`{p}.{d}.{t}`"
+
+    def _options(self) -> dict[str, Any]:
+        return self.entry.options if self.entry else self.config
+
+    def effective_filters(self) -> FilterConfig:
+        """Filters for the next export: the filters file if configured, else the options."""
+        if self._file_filters is not None:
+            return self._file_filters
+        return filters_from_options(self._options())
+
+    def load_filters_file(self) -> FilterConfig | None:
+        """(Re)read the configured filters file. Blocking; call from an executor.
+
+        Raises FiltersFileError and keeps the previous filters if the file is unusable.
+        """
+        name = (self._options().get(CONF_FILTERS_FILE) or "").strip()
+        if not name:
+            self._file_filters = None
+            return None
+        path = resolve_filters_path(self.hass.config.config_dir, name)
+        self._file_filters = load_filters_file(path)
+        _LOGGER.info(
+            "Filters loaded from %s: mode=%s, %d entity patterns, %d attribute rules, %d exceptions",
+            path,
+            self._file_filters.mode,
+            len(self._file_filters.entity_patterns),
+            len(self._file_filters.denied_attributes),
+            len(self._file_filters.denied_attributes_except),
+        )
+        return self._file_filters
 
     async def async_setup(self) -> None:
         """Set up the BigQuery client."""
@@ -1166,14 +1201,11 @@ class BigQueryExportService:
                 _LOGGER.info("Fetched %d rows from database", len(db_rows))
                 
                 # Get filtering configuration once before loop
-                if self.entry:
-                    filtering_mode = self.entry.options.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-                    allowed_entities = self.entry.options.get(CONF_ALLOWED_ENTITIES, [])
-                    denied_attributes = self.entry.options.get(CONF_DENIED_ATTRIBUTES, {})
-                else:
-                    filtering_mode = self.config.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-                    allowed_entities = self.config.get(CONF_ALLOWED_ENTITIES, [])
-                    denied_attributes = self.config.get(CONF_DENIED_ATTRIBUTES, {})
+                filters = self.effective_filters()
+                filtering_mode = filters.mode
+                allowed_entities = filters.entity_patterns
+                denied_attributes = filters.denied_attributes
+                denied_except = filters.denied_attributes_except
                 
                 # Debug logging once before processing
                 _LOGGER.info("Filtering mode: %s, Allowed entities count: %d", filtering_mode, len(allowed_entities))
@@ -1214,7 +1246,7 @@ class BigQueryExportService:
                         continue  # Skip this entity
                     
                     # Sanitize attributes to remove sensitive data
-                    attributes = sanitize_attributes(row.entity_id, attributes, denied_attributes)
+                    attributes = sanitize_attributes(row.entity_id, attributes, denied_attributes, denied_except)
                     
                     # Extract friendly_name
                     friendly_name = attributes.get('friendly_name', row.entity_id)
@@ -1382,14 +1414,11 @@ class BigQueryExportService:
                 filtered_count = 0
                 
                 # Get filtering configuration once before loop
-                if self.entry:
-                    filtering_mode = self.entry.options.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-                    allowed_entities = self.entry.options.get(CONF_ALLOWED_ENTITIES, [])
-                    denied_attributes = self.entry.options.get(CONF_DENIED_ATTRIBUTES, {})
-                else:
-                    filtering_mode = self.config.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-                    allowed_entities = self.config.get(CONF_ALLOWED_ENTITIES, [])
-                    denied_attributes = self.config.get(CONF_DENIED_ATTRIBUTES, {})
+                filters = self.effective_filters()
+                filtering_mode = filters.mode
+                allowed_entities = filters.entity_patterns
+                denied_attributes = filters.denied_attributes
+                denied_except = filters.denied_attributes_except
                 
                 # Debug logging once before processing
                 _LOGGER.info("Filtering mode: %s, Allowed entities count: %d", filtering_mode, len(allowed_entities))
@@ -1427,7 +1456,7 @@ class BigQueryExportService:
                         continue  # Skip this entity
                     
                     # Sanitize attributes to remove sensitive data
-                    attributes = sanitize_attributes(row.entity_id, attributes, denied_attributes)
+                    attributes = sanitize_attributes(row.entity_id, attributes, denied_attributes, denied_except)
                     
                     # Extract friendly_name
                     friendly_name = attributes.get('friendly_name', row.entity_id)

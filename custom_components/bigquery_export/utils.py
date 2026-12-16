@@ -134,35 +134,47 @@ def should_export_entity(entity_id: str, allowed_entities: List[str]) -> bool:
 
 
 def sanitize_attributes(
-    entity_id: str, 
-    attributes: Dict[str, Any], 
-    denied_attributes: Dict[str, List[str]]
+    entity_id: str,
+    attributes: Dict[str, Any],
+    denied_attributes: Dict[str, List[str]],
+    denied_attributes_except: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Remove denied attributes from an entity's attribute dictionary.
-    
+
     Args:
         entity_id: The entity ID
         attributes: The entity's attributes dictionary
-        denied_attributes: Dict mapping entity patterns to lists of denied attributes
-        
+        denied_attributes: Dict mapping entity patterns to denied attribute
+            names. Both sides are globs, so "*" denies every attribute.
+        denied_attributes_except: Entity patterns the deny rules skip
+
     Returns:
         Sanitized attributes dictionary
     """
     import fnmatch
-    
+
     if not attributes or not denied_attributes:
         return attributes
-    
-    sanitized = attributes.copy()
-    
-    # Find matching patterns for this entity
-    for pattern, denied_attrs in denied_attributes.items():
-        if fnmatch.fnmatch(entity_id, pattern):
-            # Remove denied attributes
-            for attr in denied_attrs:
-                sanitized.pop(attr, None)
-    
-    return sanitized
+
+    if denied_attributes_except and any(
+        fnmatch.fnmatch(entity_id, pattern) for pattern in denied_attributes_except
+    ):
+        return attributes
+
+    denied = [
+        attr
+        for pattern, attrs in denied_attributes.items()
+        if fnmatch.fnmatch(entity_id, pattern)
+        for attr in attrs
+    ]
+    if not denied:
+        return attributes
+
+    return {
+        name: value
+        for name, value in attributes.items()
+        if not any(fnmatch.fnmatchcase(name, attr) for attr in denied)
+    }
 
 
 def validate_service_account_key(service_account_key: str) -> Dict[str, Any]:

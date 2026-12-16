@@ -273,6 +273,36 @@ entities:
 
 ## 🎛️ Advanced Configuration
 
+### Filtering What Is Exported
+
+Open **Settings → Devices & Services → BigQuery Export → Configure**.
+
+- **Filtering Mode** – *Export All* treats the entity patterns as exclusions; *Include Only* exports nothing but the patterns.
+- **Entity Patterns** – entity ID globs such as `sensor.firewall_*` or `image.*`.
+- **Denied Attributes** – attributes removed before export, written `pattern:attribute`. `device_tracker.*:latitude` removes one attribute, `lock.*:*` removes all of them.
+- **Denied Attribute Exceptions** – entities the denied attribute rules skip, for example a car whose location you do want.
+
+Every list takes one item per line; commas and semicolons work too.
+
+#### Filters file (optional)
+
+To keep filters in version control, put them in a YAML file in your config folder and enter its name in **Filters File**. The file then replaces every filter on the form.
+
+```yaml
+# /config/bigquery_export_filters.yaml
+exclude_entities:          # or include_entities for allowlist mode
+  - "image.*"
+  - "sensor.firewall_*"
+deny_attributes:           # entity pattern: attributes to remove
+  "device_tracker.*": [latitude, longitude, gps_accuracy]
+  "person.*": [latitude, longitude, address]
+  "lock.*": ["*"]
+deny_attributes_except:    # entities the deny rules skip
+  - device_tracker.my_car
+```
+
+After editing the file, call `bigquery_export.reload_filters`; no restart is needed. The call returns the filters now in effect. If the file is missing or invalid, the previous filters stay in place, and at startup the integration will not start exporting until the file is fixed.
+
 ### Export Performance Tuning
 ```python
 # In const.py - customize for your system
