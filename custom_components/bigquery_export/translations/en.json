@@ -26,13 +26,32 @@
     "step": {
       "init": {
         "title": "BigQuery Export Options",
-        "description": "Update your BigQuery export settings",
+        "description": "Choose what is exported. Lists accept one item per line; commas and semicolons also work.",
         "data": {
           "filtering_mode": "Filtering Mode",
           "entity_filters": "Entity Patterns",
-          "denied_attributes": "Denied Attributes"
+          "denied_attributes": "Denied Attributes",
+          "denied_attributes_except": "Denied Attribute Exceptions",
+          "filters_file": "Filters File"
+        },
+        "data_description": {
+          "filtering_mode": "Export All: the patterns below are excluded. Include Only: only the patterns below are exported.",
+          "entity_filters": "Entity ID globs, for example sensor.firewall_* or image.*",
+          "denied_attributes": "Attributes removed before export, written pattern:attribute, for example device_tracker.*:latitude. Use * as the attribute to remove all of them.",
+          "denied_attributes_except": "Entities the denied attribute rules skip, for example device_tracker.my_car",
+          "filters_file": "Optional YAML file in the config folder, for example bigquery_export_filters.yaml. When set, it replaces every filter on this form."
+        }
+      },
+      "file_managed": {
+        "title": "BigQuery Export Options",
+        "description": "Filters are managed by {filters_file}. Edit that file and call the bigquery_export.reload_filters service to apply changes. Clear the field below to manage filters here again.",
+        "data": {
+          "filters_file": "Filters File"
         }
       }
+    },
+    "error": {
+      "invalid_filters_file": "The filters file is missing or invalid. See the Home Assistant log for details."
     }
   }
 }

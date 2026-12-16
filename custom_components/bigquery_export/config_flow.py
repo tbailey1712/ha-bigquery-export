@@ -15,11 +15,15 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.yaml import load_yaml
 
+from homeassistant.helpers import selector
+
 from .const import (
     CONF_ALLOWED_ENTITIES,
     CONF_DATASET_ID,
     CONF_DENIED_ATTRIBUTES,
+    CONF_DENIED_ATTRIBUTES_EXCEPT,
     CONF_FILTERING_MODE,
+    CONF_FILTERS_FILE,
     CONF_PROJECT_ID,
     CONF_SERVICE_ACCOUNT_KEY,
     CONF_TABLE_ID,
@@ -27,6 +31,14 @@ from .const import (
     DOMAIN,
     FILTERING_MODE_EXCLUDE,
     FILTERING_MODE_INCLUDE,
+)
+from .filters import (
+    FiltersFileError,
+    format_denied_attributes,
+    load_filters_file,
+    parse_denied_attributes,
+    parse_pattern_list,
+    resolve_filters_path,
 )
 from .utils import _resolve_secret
 
@@ -167,117 +179,108 @@ class InvalidServiceAccountKey(HomeAssistantError):
     """Error to indicate there is an invalid service account key."""
 
 
+_MULTILINE = selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+_FIELD_ENTITY_FILTERS = "entity_filters"
+
+
+def build_options_schema(options: dict[str, Any]) -> vol.Schema:
+    """Build the options form for the stored options.
+
+    When a filters file is set it owns the filters, so the form only offers
+    the file name; clearing it brings the editable fields back.
+    """
+    filters_file = options.get(CONF_FILTERS_FILE) or ""
+    file_field = {
+        vol.Optional(
+            CONF_FILTERS_FILE, description={"suggested_value": filters_file}
+        ): selector.TextSelector(),
+    }
+    if filters_file:
+        return vol.Schema(file_field)
+
+    return vol.Schema({
+        vol.Required(
+            CONF_FILTERING_MODE,
+            default=options.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE),
+        ): vol.In({
+            FILTERING_MODE_EXCLUDE: "Export All (with exclusions)",
+            FILTERING_MODE_INCLUDE: "Include Only - Secure allowlist mode",
+        }),
+        vol.Optional(
+            _FIELD_ENTITY_FILTERS,
+            description={"suggested_value": "\n".join(options.get(CONF_ALLOWED_ENTITIES) or [])},
+        ): _MULTILINE,
+        vol.Optional(
+            CONF_DENIED_ATTRIBUTES,
+            description={
+                "suggested_value": format_denied_attributes(options.get(CONF_DENIED_ATTRIBUTES) or {})
+            },
+        ): _MULTILINE,
+        vol.Optional(
+            CONF_DENIED_ATTRIBUTES_EXCEPT,
+            description={
+                "suggested_value": "\n".join(options.get(CONF_DENIED_ATTRIBUTES_EXCEPT) or [])
+            },
+        ): _MULTILINE,
+        **file_field,
+    })
+
+
+def process_options_input(user_input: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Turn submitted form text into stored options.
+
+    Options the form does not show (including the UI filters while a filters
+    file is in charge) are kept as they are.
+    """
+    options = dict(current)
+    options[CONF_FILTERS_FILE] = (user_input.get(CONF_FILTERS_FILE) or "").strip()
+    if current.get(CONF_FILTERS_FILE):
+        return options
+
+    options[CONF_FILTERING_MODE] = user_input.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
+    options[CONF_ALLOWED_ENTITIES] = parse_pattern_list(user_input.get(_FIELD_ENTITY_FILTERS, ""))
+    options[CONF_DENIED_ATTRIBUTES] = parse_denied_attributes(
+        user_input.get(CONF_DENIED_ATTRIBUTES, "")
+    )
+    options[CONF_DENIED_ATTRIBUTES_EXCEPT] = parse_pattern_list(
+        user_input.get(CONF_DENIED_ATTRIBUTES_EXCEPT, "")
+    )
+    return options
+
+
 class OptionsFlowHandler(config_entries.OptionsFlow):
     """Handle options flow for BigQuery Export."""
-
-    def __init__(self) -> None:
-        """Initialize options flow."""
-        super().__init__()
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
+        current = dict(self.config_entry.options)
+
         if user_input is not None:
-            # Process string inputs into proper data structures
-            processed_input = {}
-            
-            # Process allowed entities (from entity_filters field)
-            # Handle multiple separator types: newlines, commas, semicolons, spaces
-            allowed_str = user_input.get("entity_filters", "").strip()
-            if allowed_str:
-                # First try newlines (preferred)
-                patterns = [line.strip() for line in allowed_str.split("\n") if line.strip()]
-                
-                # If we only got one pattern, try other separators
-                if len(patterns) == 1:
-                    single_pattern = patterns[0]
-                    # Try comma separation
-                    if "," in single_pattern:
-                        patterns = [p.strip() for p in single_pattern.split(",") if p.strip()]
-                    # Try semicolon separation
-                    elif ";" in single_pattern:
-                        patterns = [p.strip() for p in single_pattern.split(";") if p.strip()]
-                    # Try space separation (be careful with this - only if no wildcards in middle)
-                    elif " " in single_pattern and "*" not in single_pattern.replace("*", ""):
-                        # Only split on spaces if there are no wildcards that might be part of pattern
-                        potential_patterns = [p.strip() for p in single_pattern.split() if p.strip()]
-                        # Validate that these look like entity patterns
-                        if all("." in p or "*" in p for p in potential_patterns):
-                            patterns = potential_patterns
-                
-                processed_input[CONF_ALLOWED_ENTITIES] = patterns
-            else:
-                processed_input[CONF_ALLOWED_ENTITIES] = []
-            
-            # Process denied attributes
-            denied_str = user_input.get(CONF_DENIED_ATTRIBUTES, "").strip()
-            denied_dict = {}
-            if denied_str:
-                for line in denied_str.split("\n"):
-                    line = line.strip()
-                    if line and ":" in line:
-                        pattern, attr = line.split(":", 1)
-                        pattern = pattern.strip()
-                        attr = attr.strip()
-                        if pattern not in denied_dict:
-                            denied_dict[pattern] = []
-                        denied_dict[pattern].append(attr)
-            processed_input[CONF_DENIED_ATTRIBUTES] = denied_dict
-            
-            # Process filtering mode
-            processed_input[CONF_FILTERING_MODE] = user_input.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-            
-            return self.async_create_entry(title="", data=processed_input)
+            options = process_options_input(user_input, current)
+            filters_file = options[CONF_FILTERS_FILE]
+            if filters_file:
+                try:
+                    path = resolve_filters_path(self.hass.config.config_dir, filters_file)
+                    await self.hass.async_add_executor_job(load_filters_file, path)
+                except FiltersFileError as err:
+                    _LOGGER.error("Filters file rejected: %s", err)
+                    errors[CONF_FILTERS_FILE] = "invalid_filters_file"
+            if not errors:
+                return self.async_create_entry(title="", data=options)
 
-        # Get current options
-        current_allowed = self.config_entry.options.get(CONF_ALLOWED_ENTITIES, [])
-        current_denied = self.config_entry.options.get(CONF_DENIED_ATTRIBUTES, {})
-        current_mode = self.config_entry.options.get(CONF_FILTERING_MODE, FILTERING_MODE_EXCLUDE)
-        
-        # Convert lists/dicts to strings for the form
-        allowed_str = "\n".join(current_allowed) if current_allowed else ""
-        denied_str = ""
-        if current_denied:
-            denied_lines = []
-            for pattern, attrs in current_denied.items():
-                if isinstance(attrs, list):
-                    for attr in attrs:
-                        denied_lines.append(f"{pattern}:{attr}")
-                else:
-                    denied_lines.append(f"{pattern}:{attrs}")
-            denied_str = "\n".join(denied_lines)
-
-        schema = vol.Schema({
-            vol.Required(
-                CONF_FILTERING_MODE,
-                default=current_mode
-            ): vol.In({
-                FILTERING_MODE_EXCLUDE: "Export All (with exclusions) - Current behavior",
-                FILTERING_MODE_INCLUDE: "Include Only - Secure allowlist mode"
-            }),
-            vol.Optional(
-                "entity_filters", 
-                default=allowed_str,
-                description={
-                    "suggested_value": allowed_str
-                }
-            ): str,
-            vol.Optional(
-                CONF_DENIED_ATTRIBUTES,
-                default=denied_str,
-                description={
-                    "suggested_value": denied_str
-                }
-            ): str,
-        })
-
+        filters_file = current.get(CONF_FILTERS_FILE) or ""
         return self.async_show_form(
-            step_id="init",
-            data_schema=schema,
-            description_placeholders={
-                "mode_help": "Export All: Uses existing filtering logic (what you have now). Include Only: Secure mode where only specified entities are exported.",
-                "entity_help": "Multiple formats supported: newlines (preferred), commas, semicolons. For 'Export All': patterns to EXCLUDE. For 'Include Only': patterns to INCLUDE. Examples:\nsensor.temperature_*, binary_sensor.door_*, light.living_room",
-                "denied_help": "Attributes to remove from exported data. Format: pattern:attribute (newlines or commas). Examples:\ndevice_tracker.*:latitude, device_tracker.*:longitude, person.*:address"
-            }
+            step_id="file_managed" if filters_file else "init",
+            data_schema=build_options_schema(current),
+            errors=errors,
+            description_placeholders={"filters_file": filters_file},
         )
+
+    async def async_step_file_managed(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Options while a filters file is in charge of the filters."""
+        return await self.async_step_init(user_input)

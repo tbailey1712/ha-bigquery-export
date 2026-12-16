@@ -112,3 +112,7 @@ backfill_statistics:
           min: 2013
           max: 2026
           mode: box
+
+reload_filters:
+  name: Reload Filters
+  description: Re-read the filters file set in the integration options and apply it to the next export. Returns the filters now in effect. If the file is invalid the previous filters stay in place.

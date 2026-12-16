@@ -9,7 +9,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
 
@@ -23,7 +23,10 @@ from .const import (
     SERVICE_FIND_DATA_GAPS,
     SERVICE_ESTIMATE_BACKFILL,
     SERVICE_BACKFILL_STATISTICS,
+    SERVICE_RELOAD_FILTERS,
+    CONF_FILTERS_FILE,
 )
+from .filters import FiltersFileError, repaired_options
 from .coordinator import BigQueryExportCoordinator
 from .services import BigQueryExportService
 
@@ -87,6 +90,58 @@ def _get_service_and_coordinator(
     return None, None
 
 
+async def _async_prepare_filters(
+    hass: HomeAssistant, entry: ConfigEntry, export_service: BigQueryExportService
+) -> None:
+    """Repair options stored by the old single-line form, then load the filters file.
+
+    Raises FiltersFileError if a configured filters file is unusable, so the
+    entry does not start exporting with filters the user did not intend.
+    """
+    fixed = repaired_options(dict(entry.options))
+    if fixed is not None:
+        _LOGGER.warning(
+            "Repaired denied attributes that an earlier options form stored as one entry; "
+            "they are now %d rules",
+            len(fixed["denied_attributes"]),
+        )
+        hass.config_entries.async_update_entry(entry, options=fixed)
+    await hass.async_add_executor_job(export_service.load_filters_file)
+
+
+async def _async_reload_filters(hass: HomeAssistant) -> dict[str, Any]:
+    """Re-read the filters file for every entry and report the filters now in effect."""
+    result: dict[str, Any] = {}
+    for data in hass.data.get(DOMAIN, {}).values():
+        service = data.get("service")
+        if not service:
+            continue
+        try:
+            await hass.async_add_executor_job(service.load_filters_file)
+        except FiltersFileError as err:
+            raise HomeAssistantError(f"Filters not reloaded, previous filters kept: {err}") from err
+        filters = service.effective_filters()
+        result = {
+            "source": (service.entry.options.get(CONF_FILTERS_FILE) or "options"),
+            "filtering_mode": filters.mode,
+            "entity_patterns": len(filters.entity_patterns),
+            "attribute_rules": len(filters.denied_attributes),
+            "attribute_exceptions": len(filters.denied_attributes_except),
+        }
+    return result
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Pick up a changed filters-file setting without restarting."""
+    service = hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("service")
+    if not service:
+        return
+    try:
+        await hass.async_add_executor_job(service.load_filters_file)
+    except FiltersFileError as err:
+        _LOGGER.error("Filters file not loaded, previous filters kept: %s", err)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up BigQuery Export from a config entry."""
     _LOGGER.debug("Setting up BigQuery Export integration")
@@ -104,6 +159,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = BigQueryExportCoordinator(hass, entry)
 
     try:
+        await _async_prepare_filters(hass, entry, export_service)
         await export_service.async_setup()
         await coordinator.async_config_entry_first_refresh()
     except Exception as err:
@@ -112,6 +168,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Add coordinator to hass.data
     hass.data[DOMAIN][entry.entry_id]["coordinator"] = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     # Forward setup to platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -152,6 +209,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 SERVICE_FIND_DATA_GAPS,
                 SERVICE_ESTIMATE_BACKFILL,
                 SERVICE_BACKFILL_STATISTICS,
+                SERVICE_RELOAD_FILTERS,
             ):
                 hass.services.async_remove(DOMAIN, svc)
 
@@ -515,6 +573,16 @@ def _async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN, SERVICE_BACKFILL_STATISTICS, handle_backfill_statistics,
         schema=SERVICE_BACKFILL_STATISTICS_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def handle_reload_filters(call: ServiceCall) -> dict[str, Any] | None:
+        """Handle the reload filters service call."""
+        result = await _async_reload_filters(hass)
+        return result if call.return_response else None
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_RELOAD_FILTERS, handle_reload_filters,
         supports_response=SupportsResponse.OPTIONAL,
     )
 
