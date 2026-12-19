@@ -134,3 +134,5 @@ cloud_functions/
 home_assistant_sensors/
 ml_models/
 reports/
+# Editor and deploy backups
+*.backup
