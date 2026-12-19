@@ -271,6 +271,29 @@ entities:
 - `current_status`: Real-time export progress
 - `project_id`, `dataset_id`, `table_id`: Configuration details
 
+### Storage, Growth and Cost Sensors
+
+Eight sensors show how much data is in BigQuery and what it costs. They refresh at startup and once a day, or on demand with `bigquery_export.refresh_storage_stats`.
+
+| Sensor | State | Attributes |
+|---|---|---|
+| BigQuery History | Weeks between the oldest and newest day of data | Oldest and newest date, days with data, missing days |
+| BigQuery Rows | Total rows in the export table | Rows per day, last 7 days against the 7 before |
+| BigQuery Storage | Dataset size in GiB (logical) | Physical size, compression ratio, billing model, size per table |
+| BigQuery Storage Growth | GiB added in the last 7 complete days | GiB per day, projection for 30 days, row growth |
+| Attribute Richness | Average attributes per state row, yesterday | Share of rows with attributes, share that are attribute-only updates |
+| BigQuery Free Storage Used | Percent of the 10 GiB free storage tier | Billed size under the dataset's billing model |
+| BigQuery Free Query Used | Percent of the 1 TiB monthly free query tier | Projection to month end, job count |
+| BigQuery Monthly Cost | Estimated USD per month | Storage cost under logical and physical billing, the cheaper model, query cost |
+
+Notes:
+
+- Sizes and cost cover every table in the dataset, because that is what is billed. The history, row and growth figures cover the export table. Days are the day a state last changed.
+- Cost is an estimate from US multi-region list prices. The free tier is shared across a billing account, so other projects reduce it.
+- Storage and history come from table metadata. Attribute richness is one query over a single day of data.
+- Query usage counts every query in the project, not only the exporter's. It needs the `bigquery.jobs.listAll` permission (role **BigQuery Resource Viewer**); without it that sensor stays unknown and the others still work.
+- If physical billing is shown as cheaper, the dataset's storage billing model can be changed in the BigQuery console. Check Google's documentation first: physical billing also charges for time travel and fail-safe storage, which the estimate leaves out, and the model can only be changed once every 14 days.
+
 ## 🎛️ Advanced Configuration
 
 ### Filtering What Is Exported

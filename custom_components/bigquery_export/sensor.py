@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.event import async_track_time_interval
 
 from .const import (
     ATTR_EXPORT_STATUS,
@@ -20,6 +21,9 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import BigQueryExportCoordinator
+from .storage_sensors import build_storage_sensors
+
+STORAGE_REFRESH_INTERVAL = timedelta(hours=24)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +58,7 @@ async def async_setup_entry(
     statistics_export_sensor = BigQueryStatisticsExportSensor(coordinator, config_entry, service, hass)
     coverage_sensor = BigQueryCoverageSensor(coordinator, config_entry, service, hass)
     gaps_sensor = BigQueryDataGapsSensor(coordinator, config_entry, service, hass)
+    storage_sensors = build_storage_sensors(config_entry, VERSION)
 
     # Store sensors in hass.data so service calls can update them
     hass.data[DOMAIN][config_entry.entry_id]["sensors"] = {
@@ -62,6 +67,7 @@ async def async_setup_entry(
         "statistics_export": statistics_export_sensor,
         "coverage": coverage_sensor,
         "gaps": gaps_sensor,
+        "storage": storage_sensors,
     }
 
     # Add all sensors
@@ -72,7 +78,19 @@ async def async_setup_entry(
         statistics_export_sensor,
         coverage_sensor,
         gaps_sensor,
+        *storage_sensors,
     ])
+
+    async def _refresh_storage(_now=None) -> None:
+        """Refresh the storage sensors; they keep their last values on failure."""
+        try:
+            await async_refresh_storage_sensors(hass, config_entry.entry_id)
+        except Exception as err:
+            _LOGGER.warning("Error refreshing storage statistics: %s", err)
+
+    config_entry.async_on_unload(
+        async_track_time_interval(hass, _refresh_storage, STORAGE_REFRESH_INTERVAL)
+    )
 
     # Auto-populate sensors on startup
     async def _populate_sensors():
@@ -122,8 +140,19 @@ async def async_setup_entry(
 
         _LOGGER.info("Sensor population: all 4 queries complete in %.1fs total", time.monotonic() - total_start)
 
+        await _refresh_storage()
+
     # Schedule sensor population
     hass.async_create_task(_populate_sensors())
+
+
+async def async_refresh_storage_sensors(hass: HomeAssistant, entry_id: str) -> dict[str, Any]:
+    """Collect storage statistics and publish them to the storage sensors."""
+    entry_data = hass.data[DOMAIN][entry_id]
+    stats = await entry_data["service"].async_collect_storage_stats()
+    for sensor in entry_data.get("sensors", {}).get("storage", []):
+        await sensor.async_update_data(stats)
+    return stats
 
 
 class BigQueryExportSensor(CoordinatorEntity, SensorEntity):

@@ -24,6 +24,7 @@ from .const import (
     SERVICE_ESTIMATE_BACKFILL,
     SERVICE_BACKFILL_STATISTICS,
     SERVICE_RELOAD_FILTERS,
+    SERVICE_REFRESH_STORAGE_STATS,
     CONF_FILTERS_FILE,
 )
 from .filters import FiltersFileError, repaired_options
@@ -210,6 +211,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 SERVICE_ESTIMATE_BACKFILL,
                 SERVICE_BACKFILL_STATISTICS,
                 SERVICE_RELOAD_FILTERS,
+                SERVICE_REFRESH_STORAGE_STATS,
             ):
                 hass.services.async_remove(DOMAIN, svc)
 
@@ -583,6 +585,20 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     hass.services.async_register(
         DOMAIN, SERVICE_RELOAD_FILTERS, handle_reload_filters,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    async def handle_refresh_storage_stats(call: ServiceCall) -> dict[str, Any] | None:
+        """Handle the refresh storage statistics service call."""
+        from .sensor import async_refresh_storage_sensors
+
+        result: dict[str, Any] = {}
+        for entry_id in list(hass.data.get(DOMAIN, {})):
+            result = await async_refresh_storage_sensors(hass, entry_id)
+        return result if call.return_response else None
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_REFRESH_STORAGE_STATS, handle_refresh_storage_stats,
         supports_response=SupportsResponse.OPTIONAL,
     )
 
