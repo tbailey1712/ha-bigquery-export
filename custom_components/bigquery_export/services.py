@@ -7,7 +7,7 @@ import logging
 import tempfile
 import os
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from google.cloud import bigquery
@@ -61,6 +61,7 @@ from .features import (
     get_entity_metadata,
     prefetch_registries,
 )
+from .storage_stats import collect_storage_stats
 from .filters import (
     FilterConfig,
     filters_from_options,
@@ -402,6 +403,17 @@ class BigQueryExportService:
         self._last_export_count: int = 0
         self._table_verified: bool = False
         self._file_filters: FilterConfig | None = None
+
+    async def async_collect_storage_stats(self) -> dict[str, Any]:
+        """Collect history, growth, attribute and cost statistics from BigQuery."""
+        return await self.hass.async_add_executor_job(
+            collect_storage_stats,
+            self._client,
+            self.config[CONF_PROJECT_ID],
+            self.config[CONF_DATASET_ID],
+            self.config.get(CONF_TABLE_ID, DEFAULT_TABLE_ID),
+            datetime.now(timezone.utc),
+        )
 
     def _should_export_events(self) -> bool:
         """Check if events export is enabled in configuration."""

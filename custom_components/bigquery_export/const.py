@@ -13,6 +13,7 @@ SERVICE_FIND_DATA_GAPS = "find_data_gaps"
 SERVICE_ESTIMATE_BACKFILL = "estimate_backfill"
 SERVICE_BACKFILL_STATISTICS = "backfill_statistics"
 SERVICE_RELOAD_FILTERS = "reload_filters"
+SERVICE_REFRESH_STORAGE_STATS = "refresh_storage_stats"
 
 # Configuration keys
 CONF_PROJECT_ID = "project_id"

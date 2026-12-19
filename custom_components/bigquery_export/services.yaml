@@ -116,3 +116,7 @@ backfill_statistics:
 reload_filters:
   name: Reload Filters
   description: Re-read the filters file set in the integration options and apply it to the next export. Returns the filters now in effect. If the file is invalid the previous filters stay in place.
+
+refresh_storage_stats:
+  name: Refresh Storage Statistics
+  description: Re-read how much data is in BigQuery, how it is growing, how many rows carry attributes, free tier use and monthly cost, and update the storage sensors. Runs by itself once a day. Returns the statistics.
