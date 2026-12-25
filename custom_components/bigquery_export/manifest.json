@@ -1,18 +1,16 @@
 {
   "domain": "bigquery_export",
   "name": "BigQuery Export",
-  "version": "1.4.0",
-  "documentation": "https://github.com/yourusername/ha-bigquery-export",
-  "issue_tracker": "https://github.com/yourusername/ha-bigquery-export/issues",
-  "dependencies": [],
-  "codeowners": ["@yourusername"],
+  "codeowners": ["@tbailey1712"],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/tbailey1712/ha-bigquery-export",
+  "integration_type": "service",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/tbailey1712/ha-bigquery-export/issues",
   "requirements": [
     "google-cloud-bigquery>=3.0.0",
     "google-auth>=2.0.0"
   ],
-  "config_flow": true,
-  "integration_type": "service",
-  "iot_class": "cloud_push",
-  "after_dependencies": ["recorder"],
-  "quality_scale": "silver"
+  "version": "1.5.0"
 }

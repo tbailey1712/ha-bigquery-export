@@ -4,7 +4,6 @@ These functions compute ML-ready features from entity states and attributes.
 """
 from __future__ import annotations
 
-import json
 import logging
 import math
 from datetime import datetime

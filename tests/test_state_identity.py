@@ -15,22 +15,22 @@ from custom_components.bigquery_export.services import _build_state_record
 LAST_CHANGED_TS = datetime(2026, 10, 21, 21, 28, 3, tzinfo=timezone.utc).timestamp()
 
 
-def _row(last_updated_ts):
+def _row(last_updated_ts, context_id_bin=None, context_user_id_bin=None):
     return SimpleNamespace(
         entity_id="climate.thermostat_upstairs",
         state="heat",
         last_changed_ts=LAST_CHANGED_TS,
         last_updated_ts=last_updated_ts,
-        context_id=None,
-        context_user_id=None,
+        context_id_bin=context_id_bin,
+        context_user_id_bin=context_user_id_bin,
     )
 
 
-def _record(last_updated_ts, hvac_action):
+def _record(last_updated_ts, hvac_action, **row_fields):
     lc = datetime.fromtimestamp(LAST_CHANGED_TS, tz=timezone.utc)
     lu = datetime.fromtimestamp(last_updated_ts, tz=timezone.utc)
     return _build_state_record(
-        row=_row(last_updated_ts),
+        row=_row(last_updated_ts, **row_fields),
         attributes={"hvac_action": hvac_action},
         last_changed_iso=lc.isoformat(),
         last_updated_iso=lu.isoformat(),
@@ -106,3 +106,9 @@ def test_partition_dates_are_validated():
 
     with pytest.raises(ValueError):
         _merge(partition_dates=["2026-10-22'; DROP TABLE x; --"])
+
+
+def test_state_record_carries_context_ids_from_binary_columns():
+    record = _record(LAST_CHANGED_TS, "heating", context_id_bin=b"\x01\xab", context_user_id_bin=None)
+    assert record["context_id"] == "01ab"
+    assert record["context_user_id"] is None

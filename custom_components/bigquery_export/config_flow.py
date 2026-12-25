@@ -3,17 +3,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import Any
 
 import voluptuous as vol
-import yaml
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.util.yaml import load_yaml
 
 from homeassistant.helpers import selector
 
@@ -94,7 +91,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
                 )
                 
                 # Test connection by listing datasets
-                datasets = list(client.list_datasets(max_results=1))
+                list(client.list_datasets(max_results=1))
                 
                 # Check if the specified dataset exists
                 dataset_id = data[CONF_DATASET_ID]

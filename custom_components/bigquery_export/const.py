@@ -181,6 +181,33 @@ BIGQUERY_SCHEMA = [
     {"name": "export_timestamp", "type": "TIMESTAMP", "mode": "REQUIRED"},
 ]
 
+# Long-term statistics table, created on first use.
+STATISTICS_TABLE_ID = "statistics_data"
+STATISTICS_SCHEMA = [
+    {"name": "record_id", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "statistic_id", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "entity_id", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "start_ts", "type": "TIMESTAMP", "mode": "REQUIRED"},
+    {"name": "created_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+    {"name": "last_reset_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+    {"name": "mean", "type": "FLOAT", "mode": "NULLABLE"},
+    {"name": "min", "type": "FLOAT", "mode": "NULLABLE"},
+    {"name": "max", "type": "FLOAT", "mode": "NULLABLE"},
+    {"name": "sum", "type": "FLOAT", "mode": "NULLABLE"},
+    {"name": "state", "type": "FLOAT", "mode": "NULLABLE"},
+    {"name": "source", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "unit_of_measurement", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "has_mean", "type": "BOOLEAN", "mode": "NULLABLE"},
+    {"name": "has_sum", "type": "BOOLEAN", "mode": "NULLABLE"},
+    {"name": "domain", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "friendly_name", "type": "STRING", "mode": "NULLABLE"},
+    {"name": "is_hourly", "type": "BOOLEAN", "mode": "NULLABLE"},
+    {"name": "is_daily", "type": "BOOLEAN", "mode": "NULLABLE"},
+    {"name": "period_seconds", "type": "INTEGER", "mode": "NULLABLE"},
+    {"name": "export_timestamp", "type": "TIMESTAMP", "mode": "NULLABLE"},
+    {"name": "export_batch_id", "type": "STRING", "mode": "NULLABLE"},
+]
+
 # Attributes
 ATTR_EXPORT_STATUS = "export_status"
 ATTR_LAST_EXPORT = "last_export"

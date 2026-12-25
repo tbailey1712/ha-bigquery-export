@@ -90,7 +90,7 @@ def test_statistics_merge_is_keyed_on_record_id_with_partition_filter():
     assert "ON target.record_id = source.record_id" in sql
     assert "DATE(target.start_ts) BETWEEN '2026-10-28' AND '2026-10-29'" in sql
     assert "PARTITION BY record_id" in sql
-    # matched rows are rewritten (repairs Chicago-labelled start_ts), never the key
+    # matched rows are rewritten (repairs local-time start_ts), never the key
     update = sql.split("UPDATE SET", 1)[1].split("WHEN NOT MATCHED", 1)[0]
     assert "start_ts = source.start_ts" in update
     assert "record_id =" not in update

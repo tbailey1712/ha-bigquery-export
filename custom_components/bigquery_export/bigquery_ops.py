@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 
+from .const import STATISTICS_SCHEMA, STATISTICS_TABLE_ID
 from .utils import validate_bigquery_identifiers
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,6 +124,30 @@ STATISTICS_COLUMNS = [
     "is_hourly", "is_daily", "period_seconds", "export_timestamp",
     "export_batch_id",
 ]
+
+
+def statistics_table_definition(project: str, dataset: str):
+    """Return the bigquery.Table definition for the long-term statistics table.
+
+    Partitioned by day on start_ts with a required partition filter, so no
+    query can scan the whole history by accident.
+    """
+    from google.cloud import bigquery
+
+    validate_bigquery_identifiers(project, dataset, STATISTICS_TABLE_ID)
+    table = bigquery.Table(
+        f"{project}.{dataset}.{STATISTICS_TABLE_ID}",
+        schema=[
+            bigquery.SchemaField(field["name"], field["type"], field["mode"])
+            for field in STATISTICS_SCHEMA
+        ],
+    )
+    table.time_partitioning = bigquery.TimePartitioning(
+        type_=bigquery.TimePartitioningType.DAY, field="start_ts"
+    )
+    table.require_partition_filter = True
+    table.clustering_fields = ["statistic_id", "domain", "entity_id"]
+    return table
 
 
 def build_statistics_merge_query(
