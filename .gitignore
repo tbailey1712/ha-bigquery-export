@@ -136,3 +136,8 @@ ml_models/
 reports/
 # Editor and deploy backups
 *.backup
+
+# Local assistant instructions and private notes
+claude.md
+CLAUDE.md
+.bigquery_export_tmp/
