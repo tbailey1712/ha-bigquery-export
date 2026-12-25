@@ -277,12 +277,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
             return {"success": False, "error": "Export service not found"}
 
         success = await export_service.async_incremental_export()
+        if not success:
+            reason = getattr(export_service, "last_error", None) or "see the log for details"
+            raise HomeAssistantError(f"Incremental export failed: {reason}")
 
-        if success and coordinator:
+        if coordinator:
             await coordinator.async_refresh()
 
         records = getattr(export_service, "_last_export_count", 0)
-        return {"success": success, "records_exported": records}
+        return {"success": True, "records_exported": records}
 
     async def handle_check_database_retention(call: ServiceCall) -> dict[str, Any] | None:
         """Handle the check_database_retention service call."""
@@ -404,85 +407,90 @@ def _async_register_services(hass: HomeAssistant) -> None:
             _LOGGER.error("Failed to analyze export status")
             return {"success": False, "error": "Analysis failed"}
 
-    async def handle_find_data_gaps(call: ServiceCall) -> None:
+    async def handle_find_data_gaps(call: ServiceCall) -> dict[str, Any]:
         """Handle the find_data_gaps service call."""
         export_service, _ = _get_service_and_coordinator(hass)
         if not export_service:
-            return
+            return {"success": False, "error": "Export service not found"}
 
         min_gap_hours = call.data.get("min_gap_hours", 4)
         gaps = await export_service.async_find_data_gaps(min_gap_hours)
 
-        if gaps is not None:
-            for data in hass.data[DOMAIN].values():
-                sensor = data.get("sensors", {}).get("gaps")
-                if sensor:
-                    await sensor.async_update_data(gaps)
-                    break
+        if gaps is None:
+            return {"success": False, "error": "Gap analysis failed; see the log for details"}
 
-            if len(gaps) == 0:
-                message = "No data gaps found. Local database and BigQuery are in sync."
-            else:
-                message = f"## Found {len(gaps)} Data Gap(s)\n\n"
-                for i, gap in enumerate(gaps, 1):
-                    message += (
-                        f"### Gap {i} ({gap['type']})\n"
-                        f"- **Range:** {gap['start']} to {gap['end']}\n"
-                        f"- **Days:** {gap['days']}\n"
-                        f"- **Estimated Records:** {gap['estimated_records']:,}\n\n"
-                    )
+        for data in hass.data[DOMAIN].values():
+            sensor = data.get("sensors", {}).get("gaps")
+            if sensor:
+                await sensor.async_update_data(gaps)
+                break
 
-            await hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "message": message,
-                    "title": "Data Gap Analysis",
-                    "notification_id": "bigquery_data_gaps",
-                },
-            )
+        if len(gaps) == 0:
+            message = "No data gaps found. Local database and BigQuery are in sync."
+        else:
+            message = f"## Found {len(gaps)} Data Gap(s)\n\n"
+            for i, gap in enumerate(gaps, 1):
+                message += (
+                    f"### Gap {i} ({gap['type']})\n"
+                    f"- **Range:** {gap['start']} to {gap['end']}\n"
+                    f"- **Days:** {gap['days']}\n"
+                    f"- **Estimated Records:** {gap['estimated_records']:,}\n\n"
+                )
 
-    async def handle_estimate_backfill(call: ServiceCall) -> None:
+        await hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "message": message,
+                "title": "Data Gap Analysis",
+                "notification_id": "bigquery_data_gaps",
+            },
+        )
+        return {"success": True, "count": len(gaps), "gaps": gaps}
+
+    async def handle_estimate_backfill(call: ServiceCall) -> dict[str, Any]:
         """Handle the estimate_backfill service call."""
         export_service, _ = _get_service_and_coordinator(hass)
         if not export_service:
-            return
+            return {"success": False, "error": "Export service not found"}
 
         start_date = call.data["start_date"]
         end_date = call.data["end_date"]
 
         result = await export_service.async_estimate_backfill(start_date, end_date)
+        if not result:
+            return {"success": False, "error": "Estimate failed; see the log for details"}
 
-        if result:
-            await hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "message": (
-                        f"## Backfill Estimate\n"
-                        f"**Date Range:** {result['start_date']} to {result['end_date']}\n\n"
-                        f"### Data Volume\n"
-                        f"- **Total Records:** {result['total_records']:,}\n"
-                        f"- **Unique Entities:** {result['unique_entities']:,}\n"
-                        f"- **Days of Data:** {result['days_of_data']}\n\n"
-                        f"### Processing Time\n"
-                        f"- **Estimated Time:** {result['estimated_hours']} hours\n"
-                        f"- **Recommended Chunk Size:** {result['recommended_chunk_days']} days\n\n"
-                        f"### BigQuery Costs\n"
-                        f"- **Storage Size:** {result['estimated_size_gb']} GB\n"
-                        f"- **Storage Cost:** ${result['estimated_storage_cost']:.4f}\n"
-                        f"- **Monthly Query Cost:** ${result['estimated_query_cost_monthly']:.4f}"
-                    ),
-                    "title": "Backfill Cost Estimate",
-                    "notification_id": "bigquery_backfill_estimate",
-                },
-            )
+        await hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "message": (
+                    f"## Backfill Estimate\n"
+                    f"**Date Range:** {result['start_date']} to {result['end_date']}\n\n"
+                    f"### Data Volume\n"
+                    f"- **Total Records:** {result['total_records']:,}\n"
+                    f"- **Unique Entities:** {result['unique_entities']:,}\n"
+                    f"- **Days of Data:** {result['days_of_data']}\n\n"
+                    f"### Processing Time\n"
+                    f"- **Estimated Time:** {result['estimated_hours']} hours\n"
+                    f"- **Recommended Chunk Size:** {result['recommended_chunk_days']} days\n\n"
+                    f"### BigQuery Costs\n"
+                    f"- **Storage Size:** {result['estimated_size_gb']} GB\n"
+                    f"- **Storage Cost:** ${result['estimated_storage_cost']:.4f}\n"
+                    f"- **Monthly Query Cost:** ${result['estimated_query_cost_monthly']:.4f}"
+                ),
+                "title": "Backfill Cost Estimate",
+                "notification_id": "bigquery_backfill_estimate",
+            },
+        )
+        return {"success": True, **result}
 
-    async def handle_backfill_statistics(call: ServiceCall) -> None:
+    async def handle_backfill_statistics(call: ServiceCall) -> dict[str, Any]:
         """Handle the backfill_statistics service call."""
         export_service, _ = _get_service_and_coordinator(hass)
         if not export_service:
-            return
+            return {"success": False, "error": "Export service not found"}
 
         start_year = call.data.get("start_year", 2013)
         end_year = call.data.get("end_year")
@@ -500,45 +508,48 @@ def _async_register_services(hass: HomeAssistant) -> None:
             dry_run=dry_run,
             checkpoint_year=checkpoint_year,
         )
+        if not result:
+            return {"success": False, "error": "Backfill returned no result"}
 
-        if result:
-            duration_min = result["duration_seconds"] / 60
-            if result.get("error"):
-                title = "Statistics Backfill Failed"
-                message = f"**Error:** {result['error']}\n**Duration:** {duration_min:.1f} minutes"
-            elif dry_run:
-                title = "Statistics Backfill DRY RUN"
-                message = (
-                    f"**Total Records:** {result['total_records']:,}\n"
-                    f"**Years Scanned:** {len(result['years_completed'])}\n"
-                    f"**Duration:** {duration_min:.1f} minutes\n\n"
-                    f"No data was uploaded. Run without dry_run to export."
-                )
-            else:
-                failed = result.get("years_failed", [])
-                completed = result.get("years_completed", [])
-                title = (
-                    "Statistics Backfill Partial Success"
-                    if failed
-                    else "Statistics Backfill Complete"
-                )
-                message = (
-                    f"**Total Records:** {result['total_records']:,}\n"
-                    f"**Years Exported:** {len(completed)}\n"
-                    f"**Duration:** {duration_min:.1f} minutes"
-                )
-                if failed:
-                    message += f"\n**Failed Years:** {', '.join(map(str, failed))}"
-
-            await hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "message": message,
-                    "title": title,
-                    "notification_id": "bigquery_statistics_backfill",
-                },
+        duration_min = result["duration_seconds"] / 60
+        if result.get("error"):
+            title = "Statistics Backfill Failed"
+            message = f"**Error:** {result['error']}\n**Duration:** {duration_min:.1f} minutes"
+        elif dry_run:
+            title = "Statistics Backfill DRY RUN"
+            message = (
+                f"**Total Records:** {result['total_records']:,}\n"
+                f"**Years Scanned:** {len(result['years_completed'])}\n"
+                f"**Duration:** {duration_min:.1f} minutes\n\n"
+                f"No data was uploaded. Run without dry_run to export."
             )
+        else:
+            failed = result.get("years_failed", [])
+            completed = result.get("years_completed", [])
+            title = (
+                "Statistics Backfill Partial Success"
+                if failed
+                else "Statistics Backfill Complete"
+            )
+            message = (
+                f"**Total Records:** {result['total_records']:,}\n"
+                f"**Years Exported:** {len(completed)}\n"
+                f"**Duration:** {duration_min:.1f} minutes"
+            )
+            if failed:
+                message += f"\n**Failed Years:** {', '.join(map(str, failed))}"
+
+        await hass.services.async_call(
+            "persistent_notification",
+            "create",
+            {
+                "message": message,
+                "title": title,
+                "notification_id": "bigquery_statistics_backfill",
+            },
+        )
+        success = not result.get("error") and not result.get("years_failed")
+        return {"success": success, **result}
 
     # Register all services with schemas and response support
     hass.services.async_register(

@@ -1,12 +1,10 @@
 """Storage sensors: one entity per headline number, fed from one stats dict."""
 import asyncio
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from custom_components.bigquery_export.services import BigQueryExportService
 from custom_components.bigquery_export.storage_sensors import (
     STORAGE_SENSORS,
-    StorageStatSensor,
     build_storage_sensors,
 )
 from custom_components.bigquery_export.storage_stats import GIB, TIB, build_stats

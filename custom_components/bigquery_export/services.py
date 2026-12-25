@@ -24,7 +24,6 @@ from .const import (
     STATISTICS_MAX_WINDOW,
     INCREMENTAL_MAX_WINDOW,
     CONF_DATASET_ID,
-    CONF_FILTERING_MODE,
     CONF_FILTERS_FILE,
     CONF_LAST_EXPORT_TIME,
     CONF_PROJECT_ID,
@@ -33,6 +32,7 @@ from .const import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAX_BYTES_BILLED,
     DEFAULT_TABLE_ID,
+    STATISTICS_TABLE_ID,
     DOMAIN,
     FILTERING_MODE_INCLUDE,
     CONF_EXPORT_EVENTS,
@@ -49,19 +49,30 @@ from .bigquery_ops import (
     build_merge_query,
     build_statistics_merge_query,
     partition_dates_for,
+    statistics_table_definition,
 )
 from .features import (
-    safe_float,
-    extract_room_from_entity,
-    categorize_device,
     extract_domain_features,
     compute_time_features,
     encode_cyclic_time,
-    infer_occupancy,
     get_entity_metadata,
     prefetch_registries,
 )
-from .storage_stats import collect_storage_stats
+from .recorder_queries import events_query, hex_id, states_query
+from .gaps import (
+    daily_state_counts,
+    exported_days_from_partitions,
+    find_gap_days,
+    range_summary,
+)
+from .staging import (
+    clean_temp_dir,
+    export_temp_dir,
+    staging_expiry,
+    staging_table_name,
+    summarize_errors,
+)
+from .storage_stats import Pricing, collect_storage_stats, partitions_query
 from .filters import (
     FilterConfig,
     filters_from_options,
@@ -78,6 +89,8 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+EXPORT_BUSY = "An export is already running"
 
 
 def _floor_hour(ts: datetime) -> datetime:
@@ -141,6 +154,15 @@ def _build_statistics_row(row, export_timestamp: str, export_batch_id: str) -> d
     }
 
 
+def build_statistics_rows(results, should_export, export_timestamp: str, export_batch_id: str) -> list[dict[str, Any]]:
+    """Build statistics_data rows for the recorder rows the entity filter allows."""
+    return [
+        _build_statistics_row(row, export_timestamp, export_batch_id)
+        for row in results
+        if should_export(row.statistic_id)
+    ]
+
+
 def _entity_export_filter(filtering_mode: str, patterns: list[str]):
     """Return a memoized entity_id -> export? decision.
 
@@ -195,8 +217,8 @@ def _build_state_record(
         "attributes": json.dumps(attributes) if attributes else None,
         "last_changed": last_changed_iso,
         "last_updated": last_updated_iso,
-        "context_id": row.context_id,
-        "context_user_id": row.context_user_id,
+        "context_id": hex_id(row.context_id_bin),
+        "context_user_id": hex_id(row.context_user_id_bin),
         "domain": domain,
         "friendly_name": friendly_name,
         "unit_of_measurement": unit_of_measurement,
@@ -301,7 +323,8 @@ def parse_event_data(event_type: str, event_data_json: str) -> tuple[str | None,
 def convert_event_to_timeline_record(
     event_row,
     hass: HomeAssistant,
-    export_timestamp: str
+    export_timestamp: str,
+    should_export=None,
 ) -> dict[str, Any] | None:
     """Convert a recorder event row to a unified timeline record.
 
@@ -309,6 +332,7 @@ def convert_event_to_timeline_record(
         event_row: Row from events table
         hass: Home Assistant instance for metadata lookup
         export_timestamp: Timestamp of this export operation
+        should_export: Optional entity_id -> bool filter; filtered entities are skipped
 
     Returns:
         Dictionary in timeline record format, or None if event should be skipped
@@ -322,6 +346,9 @@ def convert_event_to_timeline_record(
 
         # Skip events without entity_id (can't associate them)
         if not entity_id:
+            return None
+
+        if should_export is not None and not should_export(entity_id):
             return None
 
         # Convert time_fired timestamp to datetime
@@ -363,8 +390,8 @@ def convert_event_to_timeline_record(
             "triggered_by": triggered_by,
 
             # Context linking
-            "context_id": event_row.context_id,
-            "context_user_id": event_row.context_user_id,
+            "context_id": hex_id(event_row.context_id_bin),
+            "context_user_id": hex_id(event_row.context_user_id_bin),
 
             # Metadata from entity registry
             "friendly_name": event_data.get("name") if event_data else None,
@@ -403,6 +430,10 @@ class BigQueryExportService:
         self._last_export_count: int = 0
         self._table_verified: bool = False
         self._file_filters: FilterConfig | None = None
+        self._statistics_rows_seen: int = 0
+        self._statistics_table = None
+        self.last_error: str | None = None
+        self._export_lock = asyncio.Lock()
 
     async def async_collect_storage_stats(self) -> dict[str, Any]:
         """Collect history, growth, attribute and cost statistics from BigQuery."""
@@ -510,6 +541,12 @@ class BigQueryExportService:
             # Ensure table exists
             await self._ensure_table_exists()
 
+            removed = await self.hass.async_add_executor_job(
+                clean_temp_dir, self.hass.config.config_dir
+            )
+            if removed:
+                _LOGGER.warning("Removed %d temp file(s) left by an interrupted export", removed)
+
             log_security_event(
                 self.hass,
                 "bigquery_connection_success",
@@ -528,7 +565,7 @@ class BigQueryExportService:
                 "error"
             )
             raise
-        except Exception as err:
+        except Exception:
             _LOGGER.error("Error setting up BigQuery export service", exc_info=True)
             log_security_event(
                 self.hass,
@@ -617,7 +654,9 @@ class BigQueryExportService:
         use_smart_chunking: bool = False
     ) -> bool:
         """Perform a manual export of data with automatic chunking.
-        
+
+        Refused (returns False) while another export is running.
+
         Args:
             start_time: Start time for export (optional)
             end_time: End time for export (optional, defaults to now)
@@ -626,6 +665,29 @@ class BigQueryExportService:
             chunk_size_days: Maximum days per chunk (default: 7)
             use_smart_chunking: If True, avoid reprocessing already exported data (for incremental syncs)
         """
+        lock = self._lock()
+        if lock.locked():
+            _LOGGER.warning("Manual export refused: %s", EXPORT_BUSY)
+            if status_callback:
+                status_callback("failed", EXPORT_BUSY)
+            return False
+        async with lock:
+            return await self._manual_export_locked(
+                start_time, end_time, days_back, use_bulk_upload,
+                status_callback, chunk_size_days, use_smart_chunking,
+            )
+
+    async def _manual_export_locked(
+        self,
+        start_time: datetime | None,
+        end_time: datetime | None,
+        days_back: int,
+        use_bulk_upload: bool,
+        status_callback,
+        chunk_size_days: int,
+        use_smart_chunking: bool,
+    ) -> bool:
+        """Run a manual export. The caller holds the export lock."""
         _LOGGER.info("Manual export requested: %s to %s (%d days)", start_time, end_time, days_back)
         
         if status_callback:
@@ -807,8 +869,29 @@ class BigQueryExportService:
             return None
 
     async def async_incremental_export(self) -> bool:
-        """Perform an incremental export based on last export time."""
+        """Perform an incremental export based on last export time.
+
+        Returns False, with the reason in last_error, on failure or while
+        another export is running.
+        """
+        lock = self._lock()
+        if lock.locked():
+            _LOGGER.warning("Incremental export refused: %s", EXPORT_BUSY)
+            self.last_error = EXPORT_BUSY
+            return False
+        async with lock:
+            return await self._incremental_export_locked()
+
+    def _lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_export_lock", None)
+        if lock is None:
+            lock = self._export_lock = asyncio.Lock()
+        return lock
+
+    async def _incremental_export_locked(self) -> bool:
+        """Run an incremental export. The caller holds the export lock."""
         _LOGGER.info("Starting incremental export")
+        self.last_error = None
 
         try:
             # Get last export time from persistent storage
@@ -849,6 +932,7 @@ class BigQueryExportService:
 
         except Exception as err:
             _LOGGER.error("Error during incremental export: %s", err)
+            self.last_error = str(err)
             return False
 
     def _is_after_watermark(self, ts: datetime) -> bool:
@@ -959,74 +1043,17 @@ class BigQueryExportService:
 
             with recorder.get_session() as session:
                 try:
-                    # Convert datetime to Unix timestamps
-                    start_ts = start_time.timestamp()
-                    end_ts = end_time.timestamp()
-
-                    # Build query for events table (modern HA schema with normalized tables)
-                    # Events table schema: event_id, event_type_id, data_id, time_fired_ts, context_id_bin, etc.
-                    query = text("""
-                        SELECT
-                            e.event_id,
-                            et.event_type,
-                            ed.shared_data as event_data,
-                            e.time_fired_ts as time_fired,
-                            LOWER(HEX(e.context_id_bin)) as context_id,
-                            LOWER(HEX(e.context_user_id_bin)) as context_user_id
-                        FROM events e
-                        JOIN event_types et ON e.event_type_id = et.event_type_id
-                        LEFT JOIN event_data ed ON e.data_id = ed.data_id
-                        WHERE e.time_fired_ts >= :start_ts
-                          AND e.time_fired_ts < :end_ts
-                          AND et.event_type IN :event_types
-                        ORDER BY e.time_fired_ts
-                    """)
-
-                    # Debug: Log the query parameters
-                    _LOGGER.info("Events query parameters: start_ts=%s, end_ts=%s, event_types=%s",
-                               start_ts, end_ts, event_types)
-
-                    # First check if any events exist in this time range
-                    count_query = text("""
-                        SELECT COUNT(*) as total, COUNT(DISTINCT et.event_type) as unique_types
-                        FROM events e
-                        JOIN event_types et ON e.event_type_id = et.event_type_id
-                        WHERE e.time_fired_ts >= :start_ts AND e.time_fired_ts < :end_ts
-                    """)
-                    count_result = session.execute(count_query, {"start_ts": start_ts, "end_ts": end_ts})
-                    count_row = count_result.fetchone()
-                    _LOGGER.info("Events in time range: total=%s, unique_types=%s",
-                               count_row.total if count_row else 0,
-                               count_row.unique_types if count_row else 0)
-
-                    # Check what event types exist
-                    types_query = text("""
-                        SELECT et.event_type, COUNT(*) as count
-                        FROM events e
-                        JOIN event_types et ON e.event_type_id = et.event_type_id
-                        WHERE e.time_fired_ts >= :start_ts AND e.time_fired_ts < :end_ts
-                        GROUP BY et.event_type
-                        ORDER BY count DESC
-                        LIMIT 10
-                    """)
-                    types_result = session.execute(types_query, {"start_ts": start_ts, "end_ts": end_ts})
-                    types_rows = types_result.fetchall()
-                    _LOGGER.info("Top event types in range: %s",
-                               [(row.event_type, row.count) for row in types_rows])
-
-                    # Execute main query
                     result = session.execute(
-                        query,
+                        events_query(),
                         {
-                            "start_ts": start_ts,
-                            "end_ts": end_ts,
-                            "event_types": tuple(event_types)
-                        }
+                            "start_ts": start_time.timestamp(),
+                            "end_ts": end_time.timestamp(),
+                            "event_types": list(event_types),
+                        },
                     )
-
                     rows = result.fetchall()
-                    _LOGGER.info("Queried %d events matching types %s from %s to %s",
-                               len(rows), event_types, start_time, end_time)
+                    _LOGGER.debug("Queried %d events matching types %s from %s to %s",
+                                  len(rows), event_types, start_time, end_time)
                     return rows
 
                 except Exception as err:
@@ -1069,12 +1096,15 @@ class BigQueryExportService:
                 status_callback("querying", "Querying events...")
             event_rows = await self._query_events(start_time, end_time, event_types)
 
-            # Convert events to timeline records
+            # Convert events to timeline records; the entity filters apply to events too
+            event_filters = self.effective_filters()
+            should_export_event = _entity_export_filter(event_filters.mode, event_filters.entity_patterns)
             for event_row in event_rows:
                 event_record = convert_event_to_timeline_record(
                     event_row,
                     self.hass,
-                    export_timestamp
+                    export_timestamp,
+                    should_export_event,
                 )
                 if event_record:
                     event_records.append(event_record)
@@ -1083,16 +1113,16 @@ class BigQueryExportService:
 
         # Export statistics for this time range (Phase 5 integration)
         statistics_count = 0
-        statistics_error = None
         try:
             if status_callback:
                 status_callback("exporting", "Exporting statistics...")
             stats_start, stats_end = statistics_window(start_time, end_time)
             statistics_count = await self.async_export_statistics(stats_start, stats_end)
             _LOGGER.info("Exported %d statistics records for %s to %s", statistics_count, stats_start, stats_end)
-            if statistics_count == 0:
+            if self._statistics_rows_seen == 0:
                 # The window always spans STATISTICS_LOOKBACK complete hours,
                 # which HA has compiled; zero rows means something is wrong.
+                # (Zero exported because the filters removed them all is fine.)
                 raise RuntimeError(
                     f"No statistics found for {stats_start} to {stats_end}"
                 )
@@ -1105,7 +1135,6 @@ class BigQueryExportService:
             )
         except Exception as err:
             _LOGGER.error("Failed to export statistics: %s", err)
-            statistics_error = str(err)
             # Don't fail the entire export if statistics fail - log and continue
 
             # Update sensor with error
@@ -1127,13 +1156,6 @@ class BigQueryExportService:
             
             # Query data in batches
             with recorder.get_session() as session:
-                # Check total records for reference
-                count_query = text("SELECT COUNT(*) as total FROM states")
-                count_result = session.execute(count_query)
-                total_count = count_result.scalar()
-                _LOGGER.info("Total records in states table: %s", total_count)
-                
-                
                 # Convert our datetime range to Unix timestamps
                 start_timestamp = start_time.timestamp()
                 end_timestamp = end_time.timestamp()
@@ -1180,25 +1202,7 @@ class BigQueryExportService:
                     if status_callback:
                         status_callback("exporting", f"Processing {test_count:,} records in batches...")
                     
-                # Use proper schema with joins to get entity_id and attributes
-                query = text("""
-                    SELECT 
-                        s.state,
-                        s.last_updated_ts,
-                        s.last_changed_ts,
-                        s.last_reported_ts,
-                        s.context_id,
-                        s.context_user_id,
-                        s.metadata_id,
-                        m.entity_id,
-                        sa.shared_attrs as attributes
-                    FROM states s
-                    JOIN states_meta m ON s.metadata_id = m.metadata_id
-                    LEFT JOIN state_attributes sa ON s.attributes_id = sa.attributes_id
-                    WHERE s.last_updated_ts >= :start_ts 
-                    AND s.last_updated_ts < :end_ts
-                    ORDER BY s.last_updated_ts
-                """)
+                query = states_query(session.get_bind().dialect.name)
                 
                 result = session.execute(
                     query,
@@ -1245,7 +1249,6 @@ class BigQueryExportService:
                     # Convert timestamps to datetime objects
                     last_updated = datetime.fromtimestamp(row.last_updated_ts, tz=dt_util.UTC) if row.last_updated_ts else None
                     last_changed = datetime.fromtimestamp(row.last_changed_ts, tz=dt_util.UTC) if row.last_changed_ts else last_updated
-                    last_reported = datetime.fromtimestamp(row.last_reported_ts, tz=dt_util.UTC) if row.last_reported_ts else None
                     
                     # Extract domain from entity_id (states_meta doesn't have domain column)
                     domain = row.entity_id.split('.')[0] if '.' in row.entity_id else None
@@ -1378,41 +1381,15 @@ class BigQueryExportService:
 
         temp_file_path = None
         try:
-            # Create temporary JSONL file in HA data directory instead of tmpfs
-            ha_data_dir = self.hass.config.path()
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.jsonl', delete=False, dir=ha_data_dir) as temp_file:
+            # Private temp directory on the config volume (not tmpfs, which is RAM)
+            temp_dir = export_temp_dir(self.hass.config.config_dir)
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.jsonl', delete=False, dir=temp_dir) as temp_file:
                 temp_file_path = temp_file.name
                 
                 # Set restrictive permissions (owner read/write only)
                 os.chmod(temp_file_path, 0o600)
                 
-                # On MariaDB/MySQL the optimizer drives this join from states_meta
-                # (one index range per entity) and materializes the whole result,
-                # attributes included, in a temp table to sort it. Scanning the
-                # last_updated_ts index reads rows in insert order with no sort.
-                index_hint = (
-                    "FORCE INDEX (ix_states_last_updated_ts)"
-                    if session.get_bind().dialect.name in ("mysql", "mariadb")
-                    else ""
-                )
-                query = text(f"""
-                    SELECT 
-                        s.state,
-                        s.last_updated_ts,
-                        s.last_changed_ts,
-                        s.last_reported_ts,
-                        s.context_id,
-                        s.context_user_id,
-                        s.metadata_id,
-                        m.entity_id,
-                        sa.shared_attrs as attributes
-                    FROM states s {index_hint}
-                    JOIN states_meta m ON s.metadata_id = m.metadata_id
-                    LEFT JOIN state_attributes sa ON s.attributes_id = sa.attributes_id
-                    WHERE s.last_updated_ts >= :start_ts 
-                    AND s.last_updated_ts < :end_ts
-                    ORDER BY s.last_updated_ts
-                """)
+                query = states_query(session.get_bind().dialect.name)
                 
                 # Stream rows (server-side cursor): a 7-day chunk is ~3M rows with
                 # attributes, too large to buffer in HA's memory before writing.
@@ -1529,13 +1506,14 @@ class BigQueryExportService:
                     partition_dates.update(partition_dates_for(event_records))
             
             # Create temporary table name for bulk import
-            temp_table_id = f"temp_bulk_export_{int(dt_util.utcnow().timestamp())}"
+            temp_table_id = staging_table_name("temp_bulk_export")
             temp_table_ref = self._client.dataset(self._table_ref.dataset_id).table(temp_table_id)
             
             try:
                 # Create temporary table with same schema
                 temp_table = bigquery.Table(temp_table_ref)
                 temp_table.schema = self._client.get_table(self._table_ref).schema
+                temp_table.expires = staging_expiry(dt_util.utcnow())
                 temp_table = self._client.create_table(temp_table)
                 
                 # Upload file to temporary table
@@ -1561,8 +1539,7 @@ class BigQueryExportService:
                 load_job.result()
                 
                 if load_job.errors:
-                    _LOGGER.error("BigQuery load job errors: %s", load_job.errors)
-                    raise RuntimeError(f"BigQuery load job failed: {load_job.errors}")
+                    raise RuntimeError(f"BigQuery load job failed: {summarize_errors(load_job.errors)}")
                 
                 # MERGE from temp table to main table (deduplication)
                 if status_callback:
@@ -1618,12 +1595,13 @@ class BigQueryExportService:
         """Insert a batch of rows into BigQuery with deduplication."""
         try:
             # Create a temporary table name for this batch
-            temp_table_id = f"temp_export_{int(dt_util.utcnow().timestamp())}"
+            temp_table_id = staging_table_name("temp_export")
             temp_table_ref = self._client.dataset(self._table_ref.dataset_id).table(temp_table_id)
             
             # Create temporary table with same schema
             temp_table = bigquery.Table(temp_table_ref)
             temp_table.schema = self._client.get_table(self._table_ref).schema
+            temp_table.expires = staging_expiry(dt_util.utcnow())
             temp_table = self._client.create_table(temp_table)
             
             try:
@@ -1635,8 +1613,7 @@ class BigQueryExportService:
                 )
                 
                 if errors:
-                    _LOGGER.error("BigQuery temp table insert errors: %s", errors)
-                    raise RuntimeError(f"BigQuery temp table insert errors: {errors}")
+                    raise RuntimeError(f"BigQuery temp table insert failed: {summarize_errors(errors)}")
                 
                 # MERGE from temp table to main table (deduplication)
                 merge_query = build_merge_query(
@@ -1671,7 +1648,7 @@ class BigQueryExportService:
                     raise RuntimeError("BigQuery client not initialized")
                 
                 # Test by listing datasets
-                datasets = list(self._client.list_datasets(max_results=1))
+                list(self._client.list_datasets(max_results=1))
                 _LOGGER.info("BigQuery connection test successful")
                 return True
                 
@@ -1846,6 +1823,7 @@ class BigQueryExportService:
             Number of records exported
         """
         total = 0
+        self._statistics_rows_seen = 0
         window_start = start_time
         while window_start < end_time:
             window_end = min(window_start + STATISTICS_MAX_WINDOW, end_time)
@@ -1854,6 +1832,23 @@ class BigQueryExportService:
             )
             window_start = window_end
         return total
+
+    def _ensure_statistics_table(self):
+        """Return the statistics table, creating it on first use. Blocking."""
+        if self._statistics_table is not None:
+            return self._statistics_table
+
+        from google.api_core import exceptions as gcp_exceptions
+
+        project = self.config[CONF_PROJECT_ID]
+        dataset = self.config[CONF_DATASET_ID]
+        try:
+            table = self._client.get_table(f"{project}.{dataset}.{STATISTICS_TABLE_ID}")
+        except gcp_exceptions.NotFound:
+            _LOGGER.info("Creating statistics table %s.%s", dataset, STATISTICS_TABLE_ID)
+            table = self._client.create_table(statistics_table_definition(project, dataset))
+        self._statistics_table = table
+        return table
 
     def _export_statistics_window(self, start_time: datetime, end_time: datetime) -> int:
         """Query one statistics window from the recorder and MERGE it into BigQuery."""
@@ -1892,36 +1887,46 @@ class BigQueryExportService:
             results = session.execute(
                 query, {"start_ts": start_time.timestamp(), "end_ts": end_time.timestamp()}
             ).fetchall()
-            rows = [_build_statistics_row(r, export_timestamp, export_batch_id) for r in results]
+            filters = self.effective_filters()
+            rows = build_statistics_rows(
+                results,
+                _entity_export_filter(filters.mode, filters.entity_patterns),
+                export_timestamp,
+                export_batch_id,
+            )
+        self._statistics_rows_seen += len(results)
 
         if not rows:
-            _LOGGER.info("No statistics found in time range")
+            _LOGGER.debug(
+                "No statistics to export in time range (%d found, all filtered)", len(results)
+            )
             return 0
 
         _LOGGER.info("Found %s statistics records to export", len(rows))
 
-        target = self._client.get_table(
-            f"{self.config[CONF_PROJECT_ID]}.{self.config[CONF_DATASET_ID]}.statistics_data"
-        )
+        target = self._ensure_statistics_table()
         staging_ref = bigquery.TableReference(
             bigquery.DatasetReference(target.project, target.dataset_id),
-            f"temp_statistics_{int(dt_util.utcnow().timestamp() * 1000)}",
+            staging_table_name("temp_statistics"),
         )
 
         try:
+            staging = bigquery.Table(staging_ref, schema=target.schema)
+            staging.expires = staging_expiry(dt_util.utcnow())
+            self._client.create_table(staging)
             load_job = self._client.load_table_from_json(
                 rows,
                 staging_ref,
                 job_config=bigquery.LoadJobConfig(
                     schema=target.schema,
-                    write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+                    write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
                 ),
             )
             load_job.result()
             if load_job.errors:
-                raise RuntimeError(f"Statistics load job failed: {load_job.errors}")
+                raise RuntimeError(f"Statistics load job failed: {summarize_errors(load_job.errors)}")
 
-            # Rows written before start_ts was stored as UTC carry Chicago wall
+            # Rows written before start_ts was stored as UTC carry local wall
             # time, up to a day earlier than the true date: widen the lower bound.
             dates = sorted({r["start_ts"][:10] for r in rows})
             partition_start = (datetime.fromisoformat(dates[0]) - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -2207,84 +2212,36 @@ class BigQueryExportService:
         return await self.hass.async_add_executor_job(_analyze)
 
     async def async_find_data_gaps(self, min_gap_hours: int = 4):
-        """Find gaps in exported data where local DB has data but BigQuery doesn't.
+        """Find days the local recorder holds that BigQuery does not.
 
         Args:
             min_gap_hours: Minimum gap size in hours to report (default 4)
 
-        Returns list of gaps: [{'start': datetime, 'end': datetime, 'hours': int, 'estimated_records': int}]
+        Returns a list of gaps (see gaps.find_gap_days), or None on failure.
         """
         def _find_gaps():
             try:
-                # Get BigQuery date range
-                bq_query = f"""
-                    SELECT
-                        DATE(MIN(last_changed)) as oldest_date,
-                        DATE(MAX(last_changed)) as newest_date
-                    FROM {self._fq_table}
-                    WHERE record_type = 'state' OR record_type IS NULL
-                """
-                job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
-                query_job = self._client.query(bq_query, job_config=job_config)
-                bq_result = list(query_job.result())[0]
-                bq_oldest = bq_result['oldest_date']
-                bq_newest = bq_result['newest_date']
-
-                # Query local database for gaps
                 recorder = get_instance(self.hass)
                 if not recorder:
                     return None
 
                 with recorder.get_session() as session:
-                    # Find data before BigQuery range
-                    gap_before_query = text("""
-                        SELECT
-                            DATE(MIN(last_updated)) as gap_start,
-                            DATE(MAX(last_updated)) as gap_end,
-                            COUNT(*) as records
-                        FROM states
-                        WHERE DATE(last_updated) < :bq_oldest
-                    """)
-                    gap_before = session.execute(gap_before_query, {'bq_oldest': bq_oldest}).fetchone()
+                    local_counts = daily_state_counts(session)
 
-                    # Find data after BigQuery range
-                    gap_after_query = text("""
-                        SELECT
-                            DATE(MIN(last_updated)) as gap_start,
-                            DATE(MAX(last_updated)) as gap_end,
-                            COUNT(*) as records
-                        FROM states
-                        WHERE DATE(last_updated) > :bq_newest
-                    """)
-                    gap_after = session.execute(gap_after_query, {'bq_newest': bq_newest}).fetchone()
+                table = self._table_ref
+                validate_bigquery_identifiers(table.project, table.dataset_id, table.table_id)
+                job_config = bigquery.QueryJobConfig(maximum_bytes_billed=DEFAULT_MAX_BYTES_BILLED)
+                partitions = self._client.query(
+                    partitions_query(table.project, table.dataset_id, table.table_id),
+                    job_config=job_config,
+                ).result()
 
-                    gaps = []
-
-                    # Gap before BigQuery data
-                    if gap_before and gap_before[2] > 0:
-                        gap_days = (bq_oldest - gap_before[0]).days
-                        if gap_days * 24 >= min_gap_hours:
-                            gaps.append({
-                                'type': 'before',
-                                'start': str(gap_before[0]),
-                                'end': str(gap_before[1]),
-                                'days': gap_days,
-                                'estimated_records': gap_before[2]
-                            })
-
-                    # Gap after BigQuery data
-                    if gap_after and gap_after[2] > 0:
-                        gap_days = (gap_after[1] - bq_newest).days
-                        if gap_days * 24 >= min_gap_hours:
-                            gaps.append({
-                                'type': 'after',
-                                'start': str(gap_after[0]),
-                                'end': str(gap_after[1]),
-                                'days': gap_days,
-                                'estimated_records': gap_after[2]
-                            })
-
-                    return gaps
+                return find_gap_days(
+                    local_counts,
+                    exported_days_from_partitions(partitions),
+                    today=dt_util.utcnow().date(),
+                    min_gap_hours=min_gap_hours,
+                )
 
             except Exception as err:
                 _LOGGER.error("Error finding data gaps: %s", err, exc_info=True)
@@ -2296,64 +2253,47 @@ class BigQueryExportService:
         """Estimate the size and time for a backfill operation.
 
         Args:
-            start_date: Start date (YYYY-MM-DD)
-            end_date: End date (YYYY-MM-DD)
+            start_date: Start date (YYYY-MM-DD), inclusive, UTC
+            end_date: End date (YYYY-MM-DD), inclusive, UTC
 
-        Returns dict with estimates
+        Returns dict with estimates, or None on failure.
         """
         def _estimate():
             try:
+                first = datetime.strptime(start_date, "%Y-%m-%d").date()
+                last = datetime.strptime(end_date, "%Y-%m-%d").date()
+                if last < first:
+                    raise ValueError("end_date is before start_date")
+
                 recorder = get_instance(self.hass)
                 if not recorder:
                     return None
 
                 with recorder.get_session() as session:
-                    # Count records in date range
-                    estimate_query = text("""
-                        SELECT
-                            COUNT(*) as total_records,
-                            COUNT(DISTINCT entity_id) as unique_entities,
-                            COUNT(DISTINCT DATE(last_updated)) as days_of_data
-                        FROM states
-                        WHERE DATE(last_updated) >= :start_date
-                          AND DATE(last_updated) <= :end_date
-                    """)
-                    result = session.execute(estimate_query, {
-                        'start_date': start_date,
-                        'end_date': end_date
-                    }).fetchone()
+                    summary = range_summary(session, first, last)
 
-                    if not result:
-                        return None
+                total_records = summary["total_records"]
 
-                    total_records = result[0]
-                    unique_entities = result[1]
-                    days_of_data = result[2]
+                # Rough: 10K records/minute
+                estimated_minutes = total_records / 10000
+                # ~1KB per record at the active logical storage price
+                estimated_size_gb = (total_records * 1024) / (1024 ** 3)
+                pricing = Pricing()
+                estimated_storage_cost = estimated_size_gb * pricing.logical_active_per_gib
+                # Assume queries scan about 10% of the data each month
+                estimated_query_cost_monthly = (estimated_size_gb / 1024) * pricing.query_per_tib * 0.1
 
-                    # Estimate processing time (rough: 10K records/minute)
-                    estimated_minutes = (total_records / 10000) * 1.0
-                    estimated_hours = estimated_minutes / 60
-
-                    # Estimate BigQuery storage cost ($0.02/GB, ~1KB per record)
-                    estimated_size_gb = (total_records * 1024) / (1024 ** 3)
-                    estimated_storage_cost = estimated_size_gb * 0.02
-
-                    # Estimate query cost ($5/TB, typically scan 10% of data)
-                    estimated_query_cost_monthly = (estimated_size_gb / 1024) * 5 * 0.1
-
-                    return {
-                        'start_date': start_date,
-                        'end_date': end_date,
-                        'total_records': total_records,
-                        'unique_entities': unique_entities,
-                        'days_of_data': days_of_data,
-                        'estimated_minutes': round(estimated_minutes, 1),
-                        'estimated_hours': round(estimated_hours, 2),
-                        'estimated_size_gb': round(estimated_size_gb, 3),
-                        'estimated_storage_cost': round(estimated_storage_cost, 4),
-                        'estimated_query_cost_monthly': round(estimated_query_cost_monthly, 4),
-                        'recommended_chunk_days': 7 if total_records > 100000 else 30
-                    }
+                return {
+                    'start_date': start_date,
+                    'end_date': end_date,
+                    **summary,
+                    'estimated_minutes': round(estimated_minutes, 1),
+                    'estimated_hours': round(estimated_minutes / 60, 2),
+                    'estimated_size_gb': round(estimated_size_gb, 3),
+                    'estimated_storage_cost': round(estimated_storage_cost, 4),
+                    'estimated_query_cost_monthly': round(estimated_query_cost_monthly, 4),
+                    'recommended_chunk_days': 7 if total_records > 100000 else 30
+                }
 
             except Exception as err:
                 _LOGGER.error("Error estimating backfill: %s", err, exc_info=True)
